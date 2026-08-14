@@ -1,0 +1,11 @@
+# Backend — deployed separately as Lambda, not part of Amplify frontend
+lambda.js
+server.js
+api/
+node_modules/
+package.json
+package-lock.json
+.env
+.env.*
+!.env.example
+vercel.json

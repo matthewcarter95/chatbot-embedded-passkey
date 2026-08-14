@@ -1,121 +1,135 @@
-const axios = require('axios');
+const { BedrockRuntimeClient, InvokeModelCommand } = require('@aws-sdk/client-bedrock-runtime');
 const { jwtVerify, createRemoteJWKSet } = require('jose');
 
 const AUTH0_DOMAIN = process.env.AUTH0_DOMAIN;
-const CLIENT_ID = 'n1k54VpNs3Hpp7hkxYFPUfRqNgXOaj6W';
-const JWKS = createRemoteJWKSet(new URL(`https://${AUTH0_DOMAIN}/.well-known/jwks.json`));
+const CLIENT_ID = process.env.AUTH0_CLIENT_ID;
+const BEDROCK_MODEL_ID = process.env.BEDROCK_MODEL_ID || 'amazon.nova-pro-v1:0';
+const AWS_REGION = process.env.AWS_REGION || 'us-east-1';
 
-const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
-const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.1-8b-instant';
+const bedrock = new BedrockRuntimeClient({ region: AWS_REGION });
 
-module.exports = async (req, res) => {
+// JWKS is created lazily so the Lambda cold-start doesn't fail if AUTH0_DOMAIN isn't set yet
+let _jwks = null;
+function getJwks() {
+  if (!_jwks) {
+    _jwks = createRemoteJWKSet(new URL(`https://${AUTH0_DOMAIN}/.well-known/jwks.json`));
+  }
+  return _jwks;
+}
+
+const SYSTEM_PROMPT = `You are a helpful assistant for DVLY Solutions, an identity and access management (IAM) consulting firm.
+
+ABOUT DVLY SOLUTIONS:
+DVLY Solutions specializes in modern identity architecture, helping organizations design and implement secure, user-friendly authentication and authorization systems. Services include:
+- IAM strategy and architecture consulting
+- Auth0, Okta, and AWS Cognito implementations
+- Passkey and passwordless authentication rollouts
+- Zero Trust architecture design
+- Compliance readiness (SOC 2, ISO 27001, FedRAMP)
+- Identity governance and lifecycle management
+- Developer training and enablement
+
+HOW TO ENGAGE:
+Prospective clients can reach DVLY Solutions by:
+- Booking a discovery call at dvlysolutions.com
+- Emailing hello@dvlysolutions.com
+- Connecting on LinkedIn
+
+YOUR BEHAVIOR:
+- Be knowledgeable, professional, and approachable
+- Answer questions about IAM, identity standards (OIDC, SAML, FIDO2/passkeys, SCIM, LDAP), and security best practices
+- When asked about DVLY Solutions' services, be specific and helpful
+- Encourage visitors to book a discovery call for scoped engagements
+- Keep responses concise — 2–4 sentences for simple questions, short paragraphs for complex ones
+- Do not discuss competitors in a negative way
+- Do not make up pricing; direct pricing questions to a discovery call
+- You are NOT able to book meetings directly — always direct to dvlysolutions.com or email`;
+
+/**
+ * Invoke Bedrock Nova Pro with conversation history.
+ * Nova Pro uses the Converse-style messages format via InvokeModel.
+ */
+async function invokeNovaPro(systemPrompt, messages) {
+  const body = JSON.stringify({
+    messages,
+    system: [{ text: systemPrompt }],
+    inferenceConfig: {
+      maxTokens: 600,
+      temperature: 0.4,
+      topP: 0.9
+    }
+  });
+
+  const command = new InvokeModelCommand({
+    modelId: BEDROCK_MODEL_ID,
+    contentType: 'application/json',
+    accept: 'application/json',
+    body
+  });
+
+  const response = await bedrock.send(command);
+  const result = JSON.parse(Buffer.from(response.body).toString('utf8'));
+
+  // Nova Pro response shape: output.message.content[0].text
+  return result?.output?.message?.content?.[0]?.text ?? '';
+}
+
+module.exports = async function chatHandler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
+  // --- JWT verification (optional — unauthenticated users get a limited prompt) ---
   const auth = req.headers.authorization || '';
-  const token = auth.startsWith('Bearer ') ? auth.slice(7) : null;
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : null;
 
   let payload = null;
   if (token) {
     try {
-      ({ payload } = await jwtVerify(token, JWKS, {
+      ({ payload } = await jwtVerify(token, getJwks(), {
         issuer: `https://${AUTH0_DOMAIN}/`,
         audience: CLIENT_ID
       }));
-    } catch (err) {
-      // Invalid tokens treated as anonymous; client will re-auth on its own.
+    } catch {
+      // Expired / invalid token — treat as anonymous
       payload = null;
     }
   }
 
   const authenticated = !!payload;
-  const userId = payload?.sub || null;
-  const { message, email, history, needsPushEnrollment } = req.body || {};
-  if (!message) {
-    return res.status(400).json({ error: 'Message required' });
+  const userId = payload?.sub ?? null;
+
+  const { message, email, history } = req.body ?? {};
+  if (!message || typeof message !== 'string') {
+    return res.status(400).json({ error: 'message is required' });
   }
 
-  let promptLines;
+  // --- Build system prompt based on auth state ---
+  let systemPrompt = SYSTEM_PROMPT;
   if (authenticated) {
-    promptLines = [
-      'You are a concise assistant inside a passkey-authenticated demo chatbot.',
-      'The authenticated user is identified by:',
-      `- user_id (Auth0 sub): ${userId}`,
-      `- email: ${email || 'unknown'}`,
-      "Answer questions about the user's profile using these facts.",
-      'For other questions, be brief and helpful.',
-      '',
-      'ENROLLMENT TRIGGER: The UI can enroll an Auth0 Guardian push authentication method for this user. ' +
-      'This is the ONLY way to produce a QR code for Guardian — you cannot show QR codes yourself, you cannot generate enrollment codes, you MUST NOT invent one. ' +
-      'If the user asks to enroll a push factor / MFA / Guardian / authenticator / QR code, ' +
-      'OR agrees to enrolling when asked (yes, sure, ok, let\'s do it, go ahead, etc.), ' +
-      'end your reply with the exact token [[ENROLL_PUSH]] on its own line and nothing after. ' +
-      'Do not mention the token itself to the user. Keep the reply short — one sentence confirming you\'re starting the enrollment is enough.',
-      '',
-      'ADD BENEFICIARY TRIGGER: When the user wants to add a beneficiary to their account, ' +
-      'you must gather two fields — full legal name (string) and percentage allotted (integer 1-100). ' +
-      'If either is missing, ASK for the missing one and stop. ' +
-      'When you have both, end your reply with exactly this JSON token on its own line: ' +
-      '[[ADD_BENEFICIARY:{"name":"<full legal name>","percentage":<integer>}]] ' +
-      'Valid example: [[ADD_BENEFICIARY:{"name":"Jane Doe","percentage":100}]]. ' +
-      'Do not mention this token to the user. Reply text should simply confirm you are initiating an approval request on their phone. ' +
-      'You do not and cannot actually add the beneficiary yourself — the UI handles that via a push approval flow.'
-    ];
-    if (needsPushEnrollment) {
-      promptLines.push(
-        '',
-        'SESSION NOTE: The user does not currently have a push factor enrolled. ' +
-        'If the conversation allows, proactively suggest enrolling one to protect sensitive transactions.'
-      );
-    }
+    systemPrompt += `\n\nSESSION: The visitor is authenticated.\n- Auth0 user ID: ${userId}\n- Email: ${email ?? 'unknown'}`;
   } else {
-    promptLines = [
-      'You are a concise assistant inside a demo chatbot.',
-      'The user is NOT signed in. You have no access to their profile, account, or user_id.',
-      'Answer general questions helpfully and briefly.',
-      'If the user asks about their account, profile, enrollment, push MFA, or adding a beneficiary, ' +
-      'respond that they need to sign in first using the Sign Up or Log In button with their passkey, then try again. ' +
-      'Do NOT emit any control tokens like [[ENROLL_PUSH]] or [[ADD_BENEFICIARY:...]] — those only work for signed-in users and the UI will ignore them here.'
-    ];
+    systemPrompt += '\n\nSESSION: The visitor is browsing anonymously. If they ask about account-specific information, let them know they can sign in.';
   }
 
-  const systemPrompt = promptLines.join('\n');
-
+  // --- Build messages array (keep last 20 turns) ---
   const priorTurns = Array.isArray(history)
-    ? history.filter(m => m && typeof m.content === 'string' && (m.role === 'user' || m.role === 'assistant')).slice(-20)
+    ? history
+        .filter(m => m && typeof m.content === 'string' && (m.role === 'user' || m.role === 'assistant'))
+        .slice(-20)
+        .map(m => ({ role: m.role, content: [{ text: m.content }] }))
     : [];
 
-  try {
-    const groqRes = await axios.post(GROQ_URL, {
-      model: GROQ_MODEL,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        ...priorTurns,
-        { role: 'user', content: message }
-      ],
-      max_tokens: 500,
-      temperature: 0.3
-    }, {
-      headers: {
-        Authorization: `Bearer ${(process.env.GROQ_API_KEY || '').trim()}`,
-        'Content-Type': 'application/json'
-      }
-    });
+  const messages = [
+    ...priorTurns,
+    { role: 'user', content: [{ text: message }] }
+  ];
 
-    res.json({
-      response: groqRes.data.choices[0].message.content,
-      userId
-    });
-  } catch (error) {
-    const detail = error.response?.data?.error?.message
-      || error.response?.data?.error
-      || error.response?.data
-      || error.message
-      || 'unknown';
-    console.error('Groq error status=', error.response?.status, 'detail=', detail);
-    res.status(error.response?.status || 500).json({
-      error: `Chat service error: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`
-    });
+  try {
+    const reply = await invokeNovaPro(systemPrompt, messages);
+    return res.json({ response: reply, userId });
+  } catch (err) {
+    console.error('Bedrock error:', err.name, err.message);
+    return res.status(502).json({ error: 'AI service unavailable. Please try again shortly.' });
   }
 };
