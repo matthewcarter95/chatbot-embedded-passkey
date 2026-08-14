@@ -11,8 +11,8 @@ module.exports = async (req, res) => {
       client_id: req.body.client_id,
       auth_session: req.body.auth_session,
       authn_response: req.body.credential,
-      scope: 'openid profile email create:me:authentication_methods read:me:authentication_methods',
-      audience: `https://${process.env.AUTH0_DOMAIN}/me/`
+      scope: 'openid profile email',
+      audience: process.env.AUTH0_AUDIENCE
     };
 
     const response = await axios.post(`https://${process.env.AUTH0_DOMAIN}/oauth/token`, requestBody, {

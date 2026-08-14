@@ -2,7 +2,7 @@ const { BedrockRuntimeClient, InvokeModelCommand } = require('@aws-sdk/client-be
 const { jwtVerify, createRemoteJWKSet } = require('jose');
 
 const AUTH0_DOMAIN = process.env.AUTH0_DOMAIN;
-const CLIENT_ID = process.env.AUTH0_CLIENT_ID;
+const AUTH0_AUDIENCE = process.env.AUTH0_AUDIENCE;
 const BEDROCK_MODEL_ID = process.env.BEDROCK_MODEL_ID || 'amazon.nova-pro-v1:0';
 const AWS_REGION = process.env.AWS_REGION || 'us-east-1';
 
@@ -88,7 +88,7 @@ module.exports = async function chatHandler(req, res) {
     try {
       ({ payload } = await jwtVerify(token, getJwks(), {
         issuer: `https://${AUTH0_DOMAIN}/`,
-        audience: CLIENT_ID
+        audience: AUTH0_AUDIENCE
       }));
     } catch {
       // Expired / invalid token — treat as anonymous

@@ -22,7 +22,7 @@ window.signup = async function signup() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         client_id: CLIENT_ID,
-        realm: 'Username-Password-Authentication',
+        realm: 'passkey',
         user_profile: { email, name: email.split('@')[0] }
       })
     });
@@ -76,7 +76,7 @@ window.login = async function login() {
     const challengeRes = await fetch(`${API_BASE}/api/passkey/login-challenge`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ client_id: CLIENT_ID, realm: 'Username-Password-Authentication' })
+      body: JSON.stringify({ client_id: CLIENT_ID, realm: 'passkey' })
     });
     const challengeData = await challengeRes.json();
     if (!challengeRes.ok) throw new Error(challengeData.error_description || 'Challenge failed');
