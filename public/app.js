@@ -151,8 +151,7 @@ window.sendMessage = async function sendMessage() {
   try {
     const headers = { 'Content-Type': 'application/json' };
     if (currentUser?.accessToken) {
-      // Send Auth0 JWT in X-Auth-Token — CloudFront OAC uses Authorization for SigV4 signing
-      headers['X-Auth-Token'] = `Bearer ${currentUser.accessToken}`;
+      headers['Authorization'] = `Bearer ${currentUser.accessToken}`;
     }
 
     const res = await fetch(`${API_BASE}/api/chat`, {
