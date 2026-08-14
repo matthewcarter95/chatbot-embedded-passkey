@@ -80,7 +80,8 @@ module.exports = async function chatHandler(req, res) {
   }
 
   // --- JWT verification (optional — unauthenticated users get a limited prompt) ---
-  const auth = req.headers.authorization || '';
+  // Auth0 token arrives in X-Auth-Token because CloudFront OAC uses Authorization for SigV4
+  const auth = req.headers['x-auth-token'] || req.headers.authorization || '';
   const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : null;
 
   let payload = null;
