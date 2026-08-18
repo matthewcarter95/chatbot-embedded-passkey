@@ -288,15 +288,17 @@ window.submitMeetingSummary = async function submitMeetingSummary() {
     footer.classList.add('hidden');
 
     // Save summary in background — don't block the scheduler
-    const headers = { 'Content-Type': 'application/json' };
-    if (currentUser?.accessToken) {
-      headers['Authorization'] = `Bearer ${currentUser.accessToken}`;
+    if (conversationHistory.length > 0) {
+      const headers = { 'Content-Type': 'application/json' };
+      if (currentUser?.accessToken) {
+        headers['Authorization'] = `Bearer ${currentUser.accessToken}`;
+      }
+      fetch(`${API_BASE}/api/meeting-summary`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ email, conversationHistory })
+      }).catch(() => {});
     }
-    fetch(`${API_BASE}/api/meeting-summary`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ email, conversationHistory })
-    }).catch(() => {});
 
     // Render the HubSpot meeting scheduler widget
     function renderWidget() {
@@ -356,7 +358,7 @@ window.showInlineScheduler = async function showInlineScheduler() {
   embed.innerHTML = '<div style="padding:20px;text-align:center;color:var(--muted);">Loading calendar...</div>';
 
   // Save conversation summary in background — don't block the scheduler
-  if (currentUser?.email) {
+  if (currentUser?.email && conversationHistory.length > 0) {
     const headers = { 'Content-Type': 'application/json' };
     if (currentUser.accessToken) {
       headers['Authorization'] = `Bearer ${currentUser.accessToken}`;
