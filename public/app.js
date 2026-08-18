@@ -300,40 +300,8 @@ window.submitMeetingSummary = async function submitMeetingSummary() {
       }).catch(() => {});
     }
 
-    // Render the HubSpot meeting scheduler widget
-    function renderWidget() {
-      embed.innerHTML = '';
-      if (window.HubSpotMeetingsWidget) {
-        window.HubSpotMeetingsWidget.create({
-          region: 'na2',
-          slug: 'matthew-keith-carter',
-          target: '#meetingSchedulerEmbed'
-        });
-      }
-    }
-
-    if (window.HubSpotMeetingsWidget) {
-      renderWidget();
-    } else {
-      embed.innerHTML = '<div style="padding:20px;text-align:center;color:var(--muted);">Loading scheduler...</div>';
-      const script = document.createElement('script');
-      script.src = 'https://meetings-na2.hubspot.com/matthew-keith-carter/meetings-loader.js';
-      script.onload = function() {
-        let attempts = 0;
-        function tryRender() {
-          if (window.HubSpotMeetingsWidget) {
-            renderWidget();
-          } else if (attempts < 10) {
-            attempts++;
-            setTimeout(tryRender, 300);
-          } else {
-            embed.innerHTML = '<div style="padding:20px;text-align:center;color:#da1e28;">Failed to load calendar. Please refresh and try again.</div>';
-          }
-        }
-        tryRender();
-      };
-      document.body.appendChild(script);
-    }
+    // Render the HubSpot meeting scheduler widget via iframe
+    embed.innerHTML = '<iframe src="https://meetings-na2.hubspot.com/matthew-keith-carter" width="100%" height="500" frameborder="0" style="border:none;border-radius:8px;" title="Schedule a meeting"></iframe>';
 
     appendMessage('Please select a time in the calendar above.', 'assistant');
   } catch (err) {
