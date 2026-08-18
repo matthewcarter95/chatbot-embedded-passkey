@@ -167,9 +167,19 @@ window.sendMessage = async function sendMessage() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Chat error');
 
-    const reply = data.response;
+    let reply = data.response;
+
+    // Check for meeting scheduling trigger
+    const hasMeetingTrigger = reply.includes('[SCHEDULE_MEETING]');
+    reply = reply.replace(/\[SCHEDULE_MEETING\]/g, '').trim();
+
     conversationHistory.push({ role: 'assistant', content: reply });
     appendMessage(reply, 'assistant');
+
+    // Auto-open inline meeting scheduler when AI detects scheduling intent
+    if (hasMeetingTrigger) {
+      setTimeout(() => showInlineScheduler(), 500);
+    }
   } catch (err) {
     appendMessage('Sorry, something went wrong. Please try again.', 'assistant error');
     // Remove the failed user message from history to avoid a broken turn
@@ -218,6 +228,185 @@ function clearError() {
 }
 
 // ---------------------------------------------------------------------------
+// Meeting Scheduler (HubSpot)
+// ---------------------------------------------------------------------------
+window.openMeetingModal = function openMeetingModal() {
+  const modal = document.getElementById('meetingModal');
+  const formStep = document.getElementById('meetingFormStep');
+  const schedulerStep = document.getElementById('meetingSchedulerStep');
+  const statusEl = document.getElementById('meetingStatus');
+  const footer = document.getElementById('meetingModalFooter');
+  const submitBtn = document.getElementById('submitMeetingBtn');
+  const embed = document.getElementById('meetingSchedulerEmbed');
+
+  statusEl.textContent = '';
+  statusEl.style.color = 'inherit';
+  formStep.classList.remove('hidden');
+  schedulerStep.classList.add('hidden');
+  footer.classList.remove('hidden');
+  submitBtn.disabled = false;
+  submitBtn.textContent = 'Continue to Scheduling';
+  embed.innerHTML = '';
+
+  const emailInput = document.getElementById('meetingEmail');
+  if (currentUser?.email) {
+    emailInput.value = currentUser.email;
+  }
+
+  modal.classList.remove('hidden');
+};
+
+window.closeMeetingModal = function closeMeetingModal() {
+  document.getElementById('meetingModal').classList.add('hidden');
+  document.getElementById('meetingSchedulerEmbed').innerHTML = '';
+};
+
+window.submitMeetingSummary = async function submitMeetingSummary() {
+  const email = document.getElementById('meetingEmail').value.trim();
+  const statusEl = document.getElementById('meetingStatus');
+  const submitBtn = document.getElementById('submitMeetingBtn');
+
+  if (!email) {
+    statusEl.style.color = '#da1e28';
+    statusEl.textContent = 'Please enter a valid work email.';
+    return;
+  }
+
+  submitBtn.disabled = true;
+  submitBtn.textContent = 'Saving conversation context...';
+  statusEl.style.color = 'var(--muted)';
+  statusEl.textContent = 'Generating meeting summary...';
+
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (currentUser?.accessToken) {
+      headers['Authorization'] = `Bearer ${currentUser.accessToken}`;
+    }
+
+    const res = await fetch(`${API_BASE}/api/meeting-summary`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        email,
+        conversationHistory
+      })
+    });
+
+    const data = await res.json();
+    if (!res.ok && !data.installUrl) {
+      throw new Error(data.error || 'Failed to save meeting summary');
+    }
+
+    // Show the scheduler step
+    const formStep = document.getElementById('meetingFormStep');
+    const schedulerStep = document.getElementById('meetingSchedulerStep');
+    const footer = document.getElementById('meetingModalFooter');
+    const embed = document.getElementById('meetingSchedulerEmbed');
+
+    formStep.classList.add('hidden');
+    schedulerStep.classList.remove('hidden');
+    footer.classList.add('hidden');
+
+    // Render the HubSpot meeting scheduler widget
+    if (window.HubSpotMeetingsWidget) {
+      window.HubSpotMeetingsWidget.create({
+        region: 'na2',
+        slug: 'matthew-keith-carter',
+        target: '#meetingSchedulerEmbed'
+      });
+    } else {
+      // Fallback: load the widget via script injection
+      embed.innerHTML = '<div style="padding:20px;text-align:center;color:var(--muted);">Loading scheduler...</div>';
+      const script = document.createElement('script');
+      script.src = 'https://meetings-na2.hubspot.com/matthew-keith-carter/meetings-loader.js';
+      script.onload = () => {
+        if (window.HubSpotMeetingsWidget) {
+          window.HubSpotMeetingsWidget.create({
+            region: 'na2',
+            slug: 'matthew-keith-carter',
+            target: '#meetingSchedulerEmbed'
+          });
+        }
+      };
+      document.body.appendChild(script);
+    }
+
+    // Add a note in chat that the summary was saved
+    appendMessage('Your conversation summary has been saved to your contact record. Please select a time in the calendar above.', 'assistant');
+  } catch (err) {
+    statusEl.style.color = '#da1e28';
+    statusEl.textContent = 'Failed to save summary: ' + err.message;
+    submitBtn.disabled = false;
+    submitBtn.textContent = 'Continue to Scheduling';
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Inline Meeting Scheduler (appears in chat area)
+// ---------------------------------------------------------------------------
+window.showInlineScheduler = async function showInlineScheduler() {
+  const scheduler = document.getElementById('inlineScheduler');
+  const embed = document.getElementById('inlineSchedulerEmbed');
+  const inputBar = document.getElementById('chatInputBar');
+
+  // Show scheduler, hide text input
+  scheduler.classList.add('active');
+  inputBar.classList.add('scheduler-active');
+  embed.innerHTML = '<div style="padding:20px;text-align:center;color:var(--muted);">Loading calendar...</div>';
+
+  // Save conversation summary in background if email is known
+  if (currentUser?.email) {
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (currentUser.accessToken) {
+        headers['Authorization'] = `Bearer ${currentUser.accessToken}`;
+      }
+      await fetch(`${API_BASE}/api/meeting-summary`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ email: currentUser.email, conversationHistory })
+      });
+    } catch {
+      // Background save — don't block the scheduler
+    }
+  }
+
+  // Render the HubSpot meeting scheduler widget
+  function renderWidget() {
+    embed.innerHTML = '';
+    if (window.HubSpotMeetingsWidget) {
+      window.HubSpotMeetingsWidget.create({
+        region: 'na2',
+        slug: 'matthew-keith-carter',
+        target: '#inlineSchedulerEmbed'
+      });
+    }
+  }
+
+  if (window.HubSpotMeetingsWidget) {
+    renderWidget();
+  } else {
+    const script = document.createElement('script');
+    script.src = 'https://meetings-na2.hubspot.com/matthew-keith-carter/meetings-loader.js';
+    script.onload = renderWidget;
+    document.body.appendChild(script);
+  }
+
+  // Scroll scheduler into view
+  scheduler.scrollIntoView({ behavior: 'smooth', block: 'end' });
+};
+
+window.closeInlineScheduler = function closeInlineScheduler() {
+  const scheduler = document.getElementById('inlineScheduler');
+  const embed = document.getElementById('inlineSchedulerEmbed');
+  const inputBar = document.getElementById('chatInputBar');
+
+  scheduler.classList.remove('active');
+  inputBar.classList.remove('scheduler-active');
+  embed.innerHTML = '';
+};
+
+// ---------------------------------------------------------------------------
 // Base64URL helpers
 // ---------------------------------------------------------------------------
 function base64UrlToBuffer(b64url) {
@@ -263,3 +452,4 @@ document.addEventListener('DOMContentLoaded', () => {
     showLoginView();
   }
 });
+

@@ -10,19 +10,28 @@
  *   POST /api/passkey/login-challenge
  *   POST /api/passkey/login
  *   POST /api/chat
+ *   POST /api/meeting-summary
  *   GET  /health
  */
 
 'use strict';
 
-const ALLOWED_ORIGIN = process.env.CORS_ORIGIN || 'https://talk.dvlysolutions.com';
+const ALLOWED_ORIGINS = (process.env.CORS_ORIGIN || 'https://talk.dvlysolutions.com,https://dvlysolutions.com,https://www.dvlysolutions.com,http://localhost:3000,http://localhost:5173,http://localhost:8080')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
-  'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type,Authorization',
-  'Access-Control-Max-Age': '86400'
-};
+function getCorsHeaders(requestOrigin) {
+  const isAllowed = requestOrigin && (ALLOWED_ORIGINS.includes(requestOrigin) || ALLOWED_ORIGINS.includes('*'));
+  const origin = isAllowed ? requestOrigin : ALLOWED_ORIGINS[0];
+  return {
+    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-Auth-Token',
+    'Access-Control-Max-Age': '86400',
+    'Vary': 'Origin'
+  };
+}
 
 // Route handlers — each module exports async (event) => { statusCode, body }
 const routes = {
@@ -31,12 +40,18 @@ const routes = {
   'POST /api/passkey/login-challenge':  () => require('./api/passkey-login-challenge'),
   'POST /api/passkey/login':            () => require('./api/passkey-login'),
   'POST /api/chat':                     () => require('./api/chat'),
+  'GET /api/hubspot/install':           () => require('./api/hubspot-install'),
+  'GET /api/hubspot/callback':          () => require('./api/hubspot-callback'),
+  'POST /api/lead':                     () => require('./api/lead'),
+  'POST /api/meeting-summary':          () => require('./api/meeting-summary'),
 };
 
-function respond(statusCode, body, extraHeaders = {}) {
+function respond(statusCode, body, extraHeaders = {}, requestOrigin = '') {
+  const isHtml = typeof body === 'string' && body.trim().startsWith('<');
+  const contentType = isHtml ? 'text/html; charset=utf-8' : 'application/json';
   return {
     statusCode,
-    headers: { 'Content-Type': 'application/json', ...CORS_HEADERS, ...extraHeaders },
+    headers: { 'Content-Type': contentType, ...getCorsHeaders(requestOrigin), ...extraHeaders },
     body: typeof body === 'string' ? body : JSON.stringify(body)
   };
 }
@@ -44,17 +59,21 @@ function respond(statusCode, body, extraHeaders = {}) {
 exports.handler = async (event) => {
   const method = (event.requestContext?.http?.method ?? event.httpMethod ?? 'GET').toUpperCase();
   const path   = event.requestContext?.http?.path   ?? event.path ?? '/';
+  const headers = Object.fromEntries(
+    Object.entries(event.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])
+  );
+  const requestOrigin = headers['origin'] || '';
 
   // Preflight
-  if (method === 'OPTIONS') return respond(204, '');
+  if (method === 'OPTIONS') return respond(204, '', {}, requestOrigin);
 
   // Health check
-  if (method === 'GET' && path === '/health') return respond(200, { ok: true });
+  if (method === 'GET' && path === '/health') return respond(200, { ok: true }, {}, requestOrigin);
 
   const routeKey = `${method} ${path}`;
   const handlerFactory = routes[routeKey];
 
-  if (!handlerFactory) return respond(404, { error: 'Not found' });
+  if (!handlerFactory) return respond(404, { error: 'Not found' }, {}, requestOrigin);
 
   // Parse JSON body (Function URLs base64-encode binary bodies)
   let parsedBody = {};
@@ -64,7 +83,7 @@ exports.handler = async (event) => {
       : (event.body ?? '{}');
     parsedBody = JSON.parse(raw || '{}');
   } catch {
-    return respond(400, { error: 'Invalid JSON body' });
+    return respond(400, { error: 'Invalid JSON body' }, {}, requestOrigin);
   }
 
   // Build a minimal req/res shim so handlers stay compatible with express-style signatures
@@ -77,9 +96,8 @@ exports.handler = async (event) => {
     method,
     path,
     body: parsedBody,
-    headers: Object.fromEntries(
-      Object.entries(event.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])
-    )
+    query: event.queryStringParameters || {},
+    headers
   };
 
   const res = {
@@ -99,10 +117,10 @@ exports.handler = async (event) => {
   try {
     const handler = handlerFactory();
     await handler(req, res);
-    if (!responseSent) return respond(204, '');
-    return respond(statusCode, responseBody);
+    if (!responseSent) return respond(204, '', {}, requestOrigin);
+    return respond(statusCode, responseBody, {}, requestOrigin);
   } catch (err) {
     console.error('Unhandled error in route', routeKey, err);
-    return respond(500, { error: 'Internal server error' });
+    return respond(500, { error: 'Internal server error' }, {}, requestOrigin);
   }
 };

@@ -224,8 +224,141 @@
     }
     .btn-send:hover { background: var(--brand-dk); }
 
+    /* ── Chat Toolbar ────────────────────────────── */
+    .chat-header-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      background: #fafafa;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .btn-lead {
+      background: #0f62fe;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 0.15s;
+    }
+    .btn-lead:hover { background: var(--brand-dk); }
+
+    /* ── Lead Modal ─────────────────────────────── */
+    .modal-backdrop {
+      position: fixed;
+      top: 0; left: 0; right: 0; bottom: 0;
+      background: rgba(0, 0, 0, 0.45);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 1000;
+      padding: 16px;
+    }
+    .modal-card {
+      background: #fff;
+      border-radius: 12px;
+      width: 100%;
+      max-width: 440px;
+      padding: 24px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.15);
+    }
+    .modal-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .modal-header h2 { font-size: 18px; font-weight: 700; color: var(--text); }
+    .btn-close {
+      background: none;
+      border: none;
+      font-size: 20px;
+      cursor: pointer;
+      color: var(--muted);
+    }
+    .modal-body p { font-size: 13px; color: var(--muted); margin-bottom: 16px; line-height: 1.5; }
+    .form-group { margin-bottom: 12px; }
+    .form-group label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 4px; color: var(--text); }
+    .form-control {
+      width: 100%;
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 14px;
+      outline: none;
+    }
+    .form-control:focus { border-color: var(--brand); }
+    .modal-footer {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 16px;
+    }
+
     /* ── Utility ─────────────────────────────────── */
     .hidden { display: none !important; }
+
+    /* ── Meeting Modal ───────────────────────────── */
+    .meeting-modal-card { max-width: 520px; }
+    #meetingSchedulerEmbed {
+      min-height: 350px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    #meetingSchedulerEmbed iframe {
+      width: 100%;
+      min-height: 350px;
+      border: none;
+    }
+    #meetingFormStep p { font-size: 13px; color: var(--muted); margin-bottom: 16px; line-height: 1.5; }
+    #meetingSchedulerStep p { font-size: 13px; color: var(--muted); line-height: 1.5; }
+
+    /* ── Inline Scheduler ────────────────────────── */
+    .inline-scheduler {
+      display: none;
+      border-top: 1px solid var(--border);
+      background: #fafafa;
+      padding: 12px 16px;
+      max-height: 500px;
+      overflow-y: auto;
+    }
+    .inline-scheduler.active { display: block; }
+    .inline-scheduler-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+    }
+    .inline-scheduler-header span {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .btn-back-chat {
+      background: none;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      color: var(--muted);
+    }
+    .btn-back-chat:hover { background: #fff; }
+    #inlineSchedulerEmbed {
+      min-height: 350px;
+      border-radius: 8px;
+      overflow: hidden;
+      background: #fff;
+    }
+    .input-bar.scheduler-active { display: none; }
   </style>
 </head>
 <body>
@@ -257,8 +390,19 @@
 
   <!-- ── Chat view ── -->
   <div id="chatView" class="hidden">
+    <div class="chat-header-bar">
+      <span style="color: var(--muted); font-size: 12px;">IAM Architecture & Identity Consulting</span>
+      <button class="btn-lead" onclick="openMeetingModal()">📅 Schedule a Meeting</button>
+    </div>
     <div id="chatBox"></div>
-    <div class="input-bar">
+    <div id="inlineScheduler" class="inline-scheduler">
+      <div class="inline-scheduler-header">
+        <span>Pick a time that works for you:</span>
+        <button class="btn-back-chat" onclick="closeInlineScheduler()">← Back to chat</button>
+      </div>
+      <div id="inlineSchedulerEmbed"></div>
+    </div>
+    <div class="input-bar" id="chatInputBar">
       <input
         id="messageInput"
         type="text"
@@ -269,8 +413,37 @@
     </div>
   </div>
 
+  <!-- ── Meeting Scheduler Modal ── -->
+  <div id="meetingModal" class="modal-backdrop hidden">
+    <div class="modal-card meeting-modal-card">
+      <div class="modal-header">
+        <h2>Schedule a Meeting</h2>
+        <button class="btn-close" onclick="closeMeetingModal()">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="meetingFormStep">
+          <p>We'll save your conversation context and then you can pick a time that works for you.</p>
+          <div class="form-group">
+            <label for="meetingEmail">Work Email *</label>
+            <input type="email" id="meetingEmail" class="form-control" placeholder="you@company.com" required />
+          </div>
+          <div id="meetingStatus" style="font-size: 13px; min-height: 18px; margin-top: 6px;"></div>
+        </div>
+        <div id="meetingSchedulerStep" class="hidden">
+          <p style="margin-bottom: 12px;">Your conversation summary has been saved. Pick a time below:</p>
+          <div id="meetingSchedulerEmbed"></div>
+        </div>
+      </div>
+      <div class="modal-footer" id="meetingModalFooter">
+        <button class="btn-ghost" onclick="closeMeetingModal()">Cancel</button>
+        <button class="btn-primary" id="submitMeetingBtn" onclick="submitMeetingSummary()">Continue to Scheduling</button>
+      </div>
+    </div>
+  </div>
+
 </main>
 
+<script src="https://meetings-na2.hubspot.com/matthew-keith-carter/meetings-loader.js" async defer></script>
 <script src="/config.js"></script>
 <script src="/app.js"></script>
 <script>
