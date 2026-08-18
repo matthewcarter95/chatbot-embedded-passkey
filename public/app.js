@@ -273,31 +273,11 @@ window.submitMeetingSummary = async function submitMeetingSummary() {
   }
 
   submitBtn.disabled = true;
-  submitBtn.textContent = 'Saving conversation context...';
-  statusEl.style.color = 'var(--muted)';
-  statusEl.textContent = 'Generating meeting summary...';
+  submitBtn.textContent = 'Opening scheduler...';
+  statusEl.textContent = '';
 
   try {
-    const headers = { 'Content-Type': 'application/json' };
-    if (currentUser?.accessToken) {
-      headers['Authorization'] = `Bearer ${currentUser.accessToken}`;
-    }
-
-    const res = await fetch(`${API_BASE}/api/meeting-summary`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        email,
-        conversationHistory
-      })
-    });
-
-    const data = await res.json();
-    if (!res.ok && !data.installUrl) {
-      throw new Error(data.error || 'Failed to save meeting summary');
-    }
-
-    // Show the scheduler step
+    // Show the scheduler step immediately
     const formStep = document.getElementById('meetingFormStep');
     const schedulerStep = document.getElementById('meetingSchedulerStep');
     const footer = document.getElementById('meetingModalFooter');
@@ -307,35 +287,56 @@ window.submitMeetingSummary = async function submitMeetingSummary() {
     schedulerStep.classList.remove('hidden');
     footer.classList.add('hidden');
 
+    // Save summary in background — don't block the scheduler
+    const headers = { 'Content-Type': 'application/json' };
+    if (currentUser?.accessToken) {
+      headers['Authorization'] = `Bearer ${currentUser.accessToken}`;
+    }
+    fetch(`${API_BASE}/api/meeting-summary`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ email, conversationHistory })
+    }).catch(() => {});
+
     // Render the HubSpot meeting scheduler widget
+    function renderWidget() {
+      embed.innerHTML = '';
+      if (window.HubSpotMeetingsWidget) {
+        window.HubSpotMeetingsWidget.create({
+          region: 'na2',
+          slug: 'matthew-keith-carter',
+          target: '#meetingSchedulerEmbed'
+        });
+      }
+    }
+
     if (window.HubSpotMeetingsWidget) {
-      window.HubSpotMeetingsWidget.create({
-        region: 'na2',
-        slug: 'matthew-keith-carter',
-        target: '#meetingSchedulerEmbed'
-      });
+      renderWidget();
     } else {
-      // Fallback: load the widget via script injection
       embed.innerHTML = '<div style="padding:20px;text-align:center;color:var(--muted);">Loading scheduler...</div>';
       const script = document.createElement('script');
       script.src = 'https://meetings-na2.hubspot.com/matthew-keith-carter/meetings-loader.js';
-      script.onload = () => {
-        if (window.HubSpotMeetingsWidget) {
-          window.HubSpotMeetingsWidget.create({
-            region: 'na2',
-            slug: 'matthew-keith-carter',
-            target: '#meetingSchedulerEmbed'
-          });
+      script.onload = function() {
+        let attempts = 0;
+        function tryRender() {
+          if (window.HubSpotMeetingsWidget) {
+            renderWidget();
+          } else if (attempts < 10) {
+            attempts++;
+            setTimeout(tryRender, 300);
+          } else {
+            embed.innerHTML = '<div style="padding:20px;text-align:center;color:#da1e28;">Failed to load calendar. Please refresh and try again.</div>';
+          }
         }
+        tryRender();
       };
       document.body.appendChild(script);
     }
 
-    // Add a note in chat that the summary was saved
-    appendMessage('Your conversation summary has been saved to your contact record. Please select a time in the calendar above.', 'assistant');
+    appendMessage('Please select a time in the calendar above.', 'assistant');
   } catch (err) {
     statusEl.style.color = '#da1e28';
-    statusEl.textContent = 'Failed to save summary: ' + err.message;
+    statusEl.textContent = 'Failed to open scheduler: ' + err.message;
     submitBtn.disabled = false;
     submitBtn.textContent = 'Continue to Scheduling';
   }
@@ -354,21 +355,17 @@ window.showInlineScheduler = async function showInlineScheduler() {
   inputBar.classList.add('scheduler-active');
   embed.innerHTML = '<div style="padding:20px;text-align:center;color:var(--muted);">Loading calendar...</div>';
 
-  // Save conversation summary in background if email is known
+  // Save conversation summary in background — don't block the scheduler
   if (currentUser?.email) {
-    try {
-      const headers = { 'Content-Type': 'application/json' };
-      if (currentUser.accessToken) {
-        headers['Authorization'] = `Bearer ${currentUser.accessToken}`;
-      }
-      await fetch(`${API_BASE}/api/meeting-summary`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ email: currentUser.email, conversationHistory })
-      });
-    } catch {
-      // Background save — don't block the scheduler
+    const headers = { 'Content-Type': 'application/json' };
+    if (currentUser.accessToken) {
+      headers['Authorization'] = `Bearer ${currentUser.accessToken}`;
     }
+    fetch(`${API_BASE}/api/meeting-summary`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ email: currentUser.email, conversationHistory })
+    }).catch(() => {});
   }
 
   // Render the HubSpot meeting scheduler widget
@@ -388,7 +385,20 @@ window.showInlineScheduler = async function showInlineScheduler() {
   } else {
     const script = document.createElement('script');
     script.src = 'https://meetings-na2.hubspot.com/matthew-keith-carter/meetings-loader.js';
-    script.onload = renderWidget;
+    script.onload = function() {
+      let attempts = 0;
+      function tryRender() {
+        if (window.HubSpotMeetingsWidget) {
+          renderWidget();
+        } else if (attempts < 10) {
+          attempts++;
+          setTimeout(tryRender, 300);
+        } else {
+          embed.innerHTML = '<div style="padding:20px;text-align:center;color:#da1e28;">Failed to load calendar. Please refresh and try again.</div>';
+        }
+      }
+      tryRender();
+    };
     document.body.appendChild(script);
   }
 
