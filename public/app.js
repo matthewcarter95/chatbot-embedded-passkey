@@ -238,15 +238,10 @@ window.openMeetingModal = function openMeetingModal() {
   if (!currentUser?.email) return;
 
   const modal = document.getElementById('meetingModal');
-  const formStep = document.getElementById('meetingFormStep');
-  const schedulerStep = document.getElementById('meetingSchedulerStep');
-  const footer = document.getElementById('meetingModalFooter');
   const embed = document.getElementById('meetingSchedulerEmbed');
 
-  formStep.classList.add('hidden');
-  footer.classList.add('hidden');
-  schedulerStep.classList.remove('hidden');
-  embed.innerHTML = '<iframe src="https://meetings-na2.hubspot.com/matthew-keith-carter" width="100%" height="500" frameborder="0" style="border:none;border-radius:8px;" title="Schedule a meeting"></iframe>';
+  const emailParam = encodeURIComponent(currentUser.email);
+  embed.innerHTML = `<iframe src="https://meetings-na2.hubspot.com/matthew-keith-carter?email=${emailParam}" width="100%" height="500" frameborder="0" style="border:none;border-radius:8px;" title="Schedule a meeting"></iframe>`;
 
   modal.classList.remove('hidden');
 
@@ -278,7 +273,8 @@ window.showInlineScheduler = async function showInlineScheduler() {
 
   scheduler.classList.add('active');
   inputBar.classList.add('scheduler-active');
-  embed.innerHTML = '<iframe src="https://meetings-na2.hubspot.com/matthew-keith-carter" width="100%" height="500" frameborder="0" style="border:none;border-radius:8px;" title="Schedule a meeting"></iframe>';
+  const emailParam = encodeURIComponent(currentUser.email);
+  embed.innerHTML = `<iframe src="https://meetings-na2.hubspot.com/matthew-keith-carter?email=${emailParam}" width="100%" height="500" frameborder="0" style="border:none;border-radius:8px;" title="Schedule a meeting"></iframe>`;
 
   if (conversationHistory.length > 0) {
     const headers = { 'Content-Type': 'application/json' };
