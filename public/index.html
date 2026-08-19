@@ -249,6 +249,7 @@
       transition: background 0.15s;
     }
     .btn-lead:hover { background: var(--brand-dk); }
+    .btn-lead:disabled { opacity: 0.4; cursor: not-allowed; }
 
     /* ── Lead Modal ─────────────────────────────── */
     .modal-backdrop {
@@ -392,7 +393,7 @@
   <div id="chatView" class="hidden">
     <div class="chat-header-bar">
       <span style="color: var(--muted); font-size: 12px;">IAM Architecture & Identity Consulting</span>
-      <button class="btn-lead" onclick="openMeetingModal()">📅 Schedule a Meeting</button>
+      <button id="scheduleBtn" class="btn-lead" onclick="openMeetingModal()" disabled>📅 Schedule a Meeting</button>
     </div>
     <div id="chatBox"></div>
     <div id="inlineScheduler" class="inline-scheduler">
@@ -444,7 +445,7 @@
 </main>
 
 <script src="/config.js"></script>
-<script src="/app.js?v=4"></script>
+<script src="/app.js?v=5"></script>
 <script>
   // Guest mode — show chat without authentication
   window.continueAsGuest = function() {
