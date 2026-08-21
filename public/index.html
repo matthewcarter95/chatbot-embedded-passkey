@@ -377,16 +377,13 @@
   <!-- ── Login / signup view ── -->
   <div id="loginView">
     <h1>Talk to us</h1>
-    <p>Sign in with a passkey to get personalized answers, or continue as a guest to ask general questions about our services.</p>
+    <p>Sign in with a passkey to get personalized answers about our IAM services.</p>
     <div class="auth-buttons">
       <button class="btn-primary" onclick="signup()">Create account with Passkey</button>
       <div class="divider">or</div>
       <button class="btn-secondary" onclick="login()">Sign in with Passkey</button>
     </div>
     <div id="authError"></div>
-    <div class="guest-link">
-      <a onclick="continueAsGuest()">Continue as guest</a>
-    </div>
   </div>
 
   <!-- ── Chat view ── -->
@@ -430,15 +427,8 @@
 </main>
 
 <script src="/config.js"></script>
-<script src="/app.js?v=5"></script>
+<script src="/app.js?v=6"></script>
 <script>
-  // Guest mode — show chat without authentication
-  window.continueAsGuest = function() {
-    document.getElementById('loginView').classList.add('hidden');
-    document.getElementById('chatView').classList.remove('hidden');
-    document.getElementById('userInfo').textContent = 'Guest';
-  };
-
   // Show logout button when signed in
   const _origShowChat = window._showChatViewHook;
   document.addEventListener('DOMContentLoaded', () => {
