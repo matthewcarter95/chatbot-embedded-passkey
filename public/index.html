@@ -41,12 +41,13 @@
       height: 56px;
     }
     .logo {
-      font-weight: 700;
-      font-size: 18px;
-      color: var(--brand);
-      letter-spacing: -0.3px;
+      display: flex;
+      align-items: center;
     }
-    .logo span { color: var(--text); }
+    .logo img {
+      height: 32px;
+      width: auto;
+    }
     #userBar {
       display: flex;
       align-items: center;
@@ -365,7 +366,7 @@
 <body>
 
 <header>
-  <div class="logo">DVLY<span> Solutions</span></div>
+  <div class="logo"><img src="https://dvlysolutions.com/dvly_logo_nav_light.webp" alt="DVLY Solutions" /></div>
   <div id="userBar">
     <span id="userInfo"></span>
     <button class="btn-ghost hidden" id="logoutBtn" onclick="logout()">Sign out</button>
