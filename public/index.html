@@ -377,12 +377,23 @@
   <!-- ── Login / signup view ── -->
   <div id="loginView">
     <h1>Talk to us</h1>
-    <p>Sign in with a passkey to get personalized answers about our IAM services.</p>
-    <div class="auth-buttons">
-      <button class="btn-primary" onclick="signup()">Create account with Passkey</button>
-      <div class="divider">or</div>
-      <button class="btn-secondary" onclick="login()">Sign in with Passkey</button>
+    <p>Create an account with a passkey, or sign in if you already have one.</p>
+
+    <div class="auth-section">
+      <label style="font-size:13px;font-weight:600;color:var(--text);display:block;margin-bottom:4px;">New here? Create an account</label>
+      <div class="auth-row">
+        <input id="signupEmail" type="email" placeholder="you@company.com" style="flex:1;border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:14px;outline:none;" />
+        <button class="btn-primary" onclick="signup()" style="white-space:nowrap;">Sign up with Passkey</button>
+      </div>
     </div>
+
+    <div class="divider" style="margin:16px 0;">or</div>
+
+    <div class="auth-section">
+      <label style="font-size:13px;font-weight:600;color:var(--text);display:block;margin-bottom:4px;">Already have a passkey?</label>
+      <button class="btn-secondary" onclick="login()" style="width:100%;">Sign in with Passkey</button>
+    </div>
+
     <div id="authError"></div>
   </div>
 
@@ -427,7 +438,7 @@
 </main>
 
 <script src="/config.js"></script>
-<script src="/app.js?v=6"></script>
+<script src="/app.js?v=7"></script>
 <script>
   // Show logout button when signed in
   const _origShowChat = window._showChatViewHook;

@@ -12,8 +12,12 @@ let conversationHistory = [];   // [{ role, content }]
 // ---------------------------------------------------------------------------
 window.signup = async function signup() {
   clearError();
-  const email = prompt('Enter your email address:');
-  if (!email) return;
+  const emailInput = document.getElementById('signupEmail');
+  const email = emailInput ? emailInput.value.trim() : null;
+  if (!email || !email.includes('@')) {
+    showError('Please enter a valid email address.');
+    return;
+  }
 
   try {
     // 1. Get registration challenge from Auth0
@@ -68,8 +72,6 @@ window.signup = async function signup() {
 // ---------------------------------------------------------------------------
 window.login = async function login() {
   clearError();
-  const email = prompt('Enter your email address:');
-  if (!email) return;
 
   try {
     // 1. Get authentication challenge
@@ -116,6 +118,16 @@ window.login = async function login() {
     });
     const tokenData = await tokenRes.json();
     if (!tokenRes.ok) throw new Error(tokenData.error_description || 'Login failed');
+
+    // Extract email from id_token (verified by Auth0, not user-provided)
+    let email = null;
+    if (tokenData.id_token) {
+      try {
+        const payload = JSON.parse(atob(tokenData.id_token.split('.')[1]));
+        email = payload.email || null;
+      } catch { /* id_token parse failed */ }
+    }
+    if (!email) throw new Error('Could not determine identity from passkey. Please sign up instead.');
 
     setUser(email, tokenData);
   } catch (err) {
