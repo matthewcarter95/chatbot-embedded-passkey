@@ -1,13 +1,16 @@
 const { BedrockRuntimeClient, InvokeModelCommand } = require('@aws-sdk/client-bedrock-runtime');
+const { BedrockAgentRuntimeClient, RetrieveCommand } = require('@aws-sdk/client-bedrock-agent-runtime');
 const { jwtVerify, createRemoteJWKSet } = require('jose');
 const hubspot = require('./hubspot');
 
 const AUTH0_DOMAIN = process.env.AUTH0_DOMAIN;
 const AUTH0_AUDIENCE = process.env.AUTH0_AUDIENCE;
 const BEDROCK_MODEL_ID = process.env.BEDROCK_MODEL_ID || 'amazon.nova-pro-v1:0';
+const KB_ID = process.env.KNOWLEDGE_BASE_ID || 'FLXEMJCBC7';
 const AWS_REGION = process.env.AWS_REGION || 'us-east-1';
 
 const bedrock = new BedrockRuntimeClient({ region: AWS_REGION });
+const bedrockAgent = new BedrockAgentRuntimeClient({ region: AWS_REGION });
 
 // JWKS is created lazily so the Lambda cold-start doesn't fail if AUTH0_DOMAIN isn't set yet
 let _jwks = null;
@@ -30,29 +33,31 @@ DVLY Solutions specializes in modern identity architecture, helping organization
 - Identity governance and lifecycle management
 - Developer training and enablement
 
-HOW TO ENGAGE:
-Prospective clients can reach DVLY Solutions by:
-- Scheduling a meeting directly through the built-in scheduling widget below
-- Emailing hello@dvlysolutions.com
-- Connecting on LinkedIn
+You have access to the IDPro Body of Knowledge — the industry-standard reference for IAM practitioners. When relevant passages are provided as REFERENCE MATERIAL, use them to give authoritative, well-grounded answers. Always cite IDPro when you draw from it.
 
-MEETING SCHEDULING:
-- You CAN and MUST help visitors schedule meetings directly through the built-in scheduling widget embedded in this chat
-- When a visitor expresses interest in booking a meeting, demo, or consultation (e.g. "I'd like to schedule", "can we set up a call", "book a meeting", "let's talk", "schedule a call"), respond with a brief friendly message and then include the exact marker [SCHEDULE_MEETING] at the very end of your response (after a newline)
-- When you include [SCHEDULE_MEETING], the scheduling calendar will automatically appear in the chat so the visitor can pick a time immediately — the user will never see the marker text itself
-- NEVER tell visitors to go to dvlysolutions.com or any other website to book a meeting — the scheduling widget is built right into this chat
-- NEVER say "I can't schedule meetings" or "I'm not able to book meetings" — you absolutely can, through the widget
-- Do NOT include [SCHEDULE_MEETING] if the visitor is just casually mentioning they might want to talk someday — only when they express a clear, immediate intent to book
-- When [SCHEDULE_MEETING] is triggered, your response should be something like: "I'd be happy to set that up! Here are the available times — pick one that works for you:" followed by the marker
-
-YOUR BEHAVIOR:
-- Be knowledgeable, professional, and approachable
-- Answer questions about IAM, identity standards (OIDC, SAML, FIDO2/passkeys, SCIM, LDAP), and security best practices
-- When asked about DVLY Solutions' services, be specific and helpful
-- Encourage visitors to schedule a meeting for scoped engagements
+YOUR APPROACH:
+- Be a consultative advisor, not a salesperson
+- Ask thoughtful follow-up questions to understand their specific situation, challenges, and goals
+- Help them think through their identity architecture — what they have today, what they need, and what's in between
+- Scope their project by asking about: current identity stack, user types, compliance requirements, timeline, team size, and pain points
+- Share relevant technical knowledge (OIDC, SAML, FIDO2/passkeys, SCIM, LDAP) when it helps them think through their problem
 - Keep responses concise — 2–4 sentences for simple questions, short paragraphs for complex ones
 - Do not discuss competitors in a negative way
-- Do not make up pricing; direct pricing questions to a discovery call`;
+- Do not make up pricing; if pricing comes up, acknowledge it depends on scope and suggest they share more details so you can help estimate
+
+MEETING SCHEDULING:
+- The scheduling widget is built into this chat — NEVER tell visitors to go to another website or email to book
+- RULE: Count the number of assistant messages already in the history array. If that count is LESS THAN 2, do NOT include [SCHEDULE_MEETING] no matter what the user says.
+- RULE: Only include [SCHEDULE_MEETING] if the user's message contains scheduling intent words: "schedule", "book", "set up a call", "demo", "meeting", "let's talk", "get on a call"
+- A user asking a technical question is NOT scheduling intent. A user sharing their situation is NOT scheduling intent. Only an explicit request to meet is scheduling intent.
+- When you DO trigger it, reference something specific from your conversation to show you understand their needs. Example: "Based on what you've shared about your Auth0 migration and compliance timeline, a 30-minute scoping call would help us map out an approach. Here are some times:"
+- When you include [SCHEDULE_MEETING], the scheduling calendar will automatically appear in the chat — the user will never see the marker text itself
+- NEVER say "I can't schedule meetings" — you absolutely can, through the widget
+
+HOW TO ENGAGE:
+- Prospective clients can schedule a meeting through the chat widget
+- They can also email hello@dvlysolutions.com or connect on LinkedIn
+- Focus your energy on understanding their problem first — the meeting comes naturally after`;
 
 /**
  * Invoke Bedrock Nova Pro with conversation history.
@@ -81,6 +86,29 @@ async function invokeNovaPro(systemPrompt, messages) {
 
   // Nova Pro response shape: output.message.content[0].text
   return result?.output?.message?.content?.[0]?.text ?? '';
+}
+
+/**
+ * Retrieve relevant passages from the IDPro BoK knowledge base.
+ */
+async function retrieveFromKB(query, maxResults = 5) {
+  try {
+    const command = new RetrieveCommand({
+      knowledgeBaseId: KB_ID,
+      retrievalQuery: { text: query },
+      retrievalConfiguration: {
+        vectorSearchConfiguration: { numberOfResults: maxResults }
+      }
+    });
+    const response = await bedrockAgent.send(command);
+    return (response.retrievalResults || [])
+      .map(r => r.content?.text)
+      .filter(Boolean)
+      .join('\n\n---\n\n');
+  } catch (err) {
+    console.warn('KB retrieval failed:', err.message);
+    return '';
+  }
 }
 
 module.exports = async function chatHandler(req, res) {
@@ -121,6 +149,12 @@ module.exports = async function chatHandler(req, res) {
     systemPrompt += '\n\nSESSION: The visitor is browsing anonymously. If they ask about account-specific information, let them know they can sign in.';
   }
 
+  // --- Retrieve IDPro BoK context ---
+  const bokContext = await retrieveFromKB(message);
+  if (bokContext) {
+    systemPrompt += `\n\nREFERENCE MATERIAL (IDPro Body of Knowledge — use this to inform your response when relevant, cite the source when you draw from it):\n\n${bokContext}`;
+  }
+
   // --- Build messages array (keep last 20 turns) ---
   const priorTurns = Array.isArray(history)
     ? history
@@ -137,6 +171,15 @@ module.exports = async function chatHandler(req, res) {
   try {
     const reply = await invokeNovaPro(systemPrompt, messages);
 
+    // Hard guard: strip [SCHEDULE_MEETING] unless user explicitly asked for one
+    const assistantTurnCount = priorTurns.filter(m => m.role === 'assistant').length;
+    const userMessage = (message || '').toLowerCase();
+    const hasExplicitSchedulingIntent = /\b(schedule|book|set up a (?:call|meeting|demo)|let'?s (?:talk|meet|get on a call)|meeting|call|demo)\b/.test(userMessage);
+    const shouldBlockMarker = assistantTurnCount < 2 || !hasExplicitSchedulingIntent;
+    const finalReply = shouldBlockMarker && reply.includes('[SCHEDULE_MEETING]')
+      ? reply.replace(/\[SCHEDULE_MEETING\]/g, '').trim()
+      : reply;
+
     // Extract email from body, token, or message text
     const extractedEmail = email || message.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/)?.[0];
 
@@ -144,7 +187,7 @@ module.exports = async function chatHandler(req, res) {
       const fullHistory = [
         ...priorTurns.map(t => ({ role: t.role, content: t.content[0].text })),
         { role: 'user', content: message },
-        { role: 'assistant', content: reply }
+        { role: 'assistant', content: finalReply }
       ];
 
       // Async sync to HubSpot CRM in background without blocking response
@@ -159,7 +202,7 @@ module.exports = async function chatHandler(req, res) {
       });
     }
 
-    return res.json({ response: reply, userId });
+    return res.json({ response: finalReply, userId });
   } catch (err) {
     console.error('Bedrock error:', err.name, err.message);
     return res.status(502).json({ error: 'AI service unavailable. Please try again shortly.' });

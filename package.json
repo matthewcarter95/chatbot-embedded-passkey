@@ -8,13 +8,15 @@
     "dev": "nodemon lambda.js"
   },
   "dependencies": {
+    "@aws-sdk/client-bedrock-agent-runtime": "^3.1115.0",
     "@aws-sdk/client-bedrock-runtime": "3.848.0",
     "axios": "1.7.9",
     "dotenv": "16.4.7",
     "jose": "5.10.0"
   },
   "devDependencies": {
-    "nodemon": "3.1.9"
+    "nodemon": "3.1.9",
+    "playwright": "^1.62.1"
   },
   "engines": {
     "node": ">=20.0.0"
