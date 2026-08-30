@@ -50,8 +50,8 @@ YOUR APPROACH:
 
 MEETING SCHEDULING:
 - The scheduling widget is built into this chat — NEVER tell visitors to go to another website or email to book
-- RULE: Count the number of assistant messages already in the history array. If that count is LESS THAN 2, do NOT include [SCHEDULE_MEETING] no matter what the user says.
 - RULE: Only include [SCHEDULE_MEETING] if the user's message contains scheduling intent words: "schedule", "book", "set up a call", "demo", "meeting", "let's talk", "get on a call"
+- You do NOT need a minimum number of prior messages. If the user explicitly asks to meet — even right after signing the MNDA or in a short/fresh conversation — include [SCHEDULE_MEETING].
 - A user asking a technical question is NOT scheduling intent. A user sharing their situation is NOT scheduling intent. Only an explicit request to meet is scheduling intent.
 - When you DO trigger it, reference something specific from your conversation to show you understand their needs. Example: "Based on what you've shared about your Auth0 migration and compliance timeline, a 30-minute scoping call would help us map out an approach. Here are some times:"
 - When you include [SCHEDULE_MEETING], the scheduling calendar will automatically appear in the chat — the user will never see the marker text itself
@@ -181,12 +181,14 @@ module.exports = async function chatHandler(req, res) {
   try {
     const reply = await invokeNovaPro(systemPrompt, messages);
 
-    // Hard guard: strip [SCHEDULE_MEETING] unless user explicitly asked for one
-    const assistantTurnCount = priorTurns.filter(m => m.role === 'assistant').length;
+    // Hard guard: strip [SCHEDULE_MEETING] unless the user explicitly asked to meet.
+    // The explicit-intent check is the gate; we deliberately do NOT require a minimum
+    // turn count, because a returning/engaged visitor can legitimately ask to schedule
+    // in a fresh session (e.g. right after e-signing the MNDA) where few assistant
+    // turns exist in the current request's history.
     const userMessage = (message || '').toLowerCase();
     const hasExplicitSchedulingIntent = /\b(schedule|book|set up a (?:call|meeting|demo)|let'?s (?:talk|meet|get on a call)|meeting|call|demo)\b/.test(userMessage);
-    const shouldBlockMarker = assistantTurnCount < 2 || !hasExplicitSchedulingIntent;
-    const finalReply = shouldBlockMarker && reply.includes('[SCHEDULE_MEETING]')
+    const finalReply = !hasExplicitSchedulingIntent && reply.includes('[SCHEDULE_MEETING]')
       ? reply.replace(/\[SCHEDULE_MEETING\]/g, '').trim()
       : reply;
 
