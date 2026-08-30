@@ -338,7 +338,7 @@ async function startMndaSigning() {
     if (!res.ok) throw new Error(data.error || 'Could not start the signing process');
 
     // data contains e.g. { id, url } for the submission
-    const signingUrl = data.url || data.submission_url;
+        const signingUrl = data.signing_url || data.url || data.submission_url;
     const box = document.getElementById('chatBox');
     const div = document.createElement('div');
     div.className = 'message assistant signing';

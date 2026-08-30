@@ -102,7 +102,18 @@ module.exports = async function docusealHandler(req, res) {
 
   try {
     const result = await createSubmission({ documentType, clientEmail: email, clientName: name });
-    return res.json({ ok: true, ...result });
+
+    // DocuSeal returns an array-ish object of submitter records (indexed 0..n).
+    // Surface the client's signing link as a clean signing_url, plus the raw payload.
+    const submitters = Array.isArray(result) ? result : Object.values(result).filter(v => v && typeof v === 'object' && v.role);
+    const clientSubmitter = (submitters || []).find(s => s.role === 'Client') || (submitters || [])[0];
+
+    return res.json({
+      ok: true,
+      submission_id: result.submission_id ?? clientSubmitter?.submission_id,
+      signing_url: clientSubmitter?.embed_src,
+      ...result
+    });
   } catch (err) {
     console.error('DocuSeal submission error:', err.message);
     const status = /configured/i.test(err.message) ? 503 : 400;
