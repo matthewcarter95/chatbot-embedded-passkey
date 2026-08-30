@@ -44,6 +44,7 @@ const routes = {
   'GET /api/hubspot/callback':          () => require('./api/hubspot-callback'),
   'POST /api/lead':                     () => require('./api/lead'),
   'POST /api/meeting-summary':          () => require('./api/meeting-summary'),
+  'POST /api/mnda':                     () => require('./api/docuseal'),
 };
 
 function respond(statusCode, body, extraHeaders = {}, requestOrigin = '') {

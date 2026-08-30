@@ -60,7 +60,14 @@ MEETING SCHEDULING:
 HOW TO ENGAGE:
 - Prospective clients can schedule a meeting through the chat widget
 - They can also email hello@dvlysolutions.com or connect on LinkedIn
-- Focus your energy on understanding their problem first — the meeting comes naturally after`;
+- Focus your energy on understanding their problem first — the meeting comes naturally after
+
+MUTUAL NDA (MNDA):
+- DVLY offers a mutual non-disclosure agreement to any prospective client before sharing sensitive details
+- If the user asks how to get an MNDA in place, or wants to share confidential info and asks for protection, offer to start the e-sign process
+- Include the marker [START_SIGNING] in your reply when the user explicitly requests an MNDA or asks to sign one (e.g. "how do we get an MNDA in place?", "let's sign an NDA", "I need to send confidential details")
+- When you include [START_SIGNING], briefly explain the MNDA protects both parties and how the e-sign works. The signing UI will appear automatically
+- Do NOT trigger [START_SIGNING] for a mere mention of NDA in passing — it must be an explicit request to actually get one in place`;
 
 /**
  * Invoke Bedrock Nova Pro with conversation history.
@@ -185,6 +192,12 @@ module.exports = async function chatHandler(req, res) {
 
     // Extract email from body, token, or message text
     const extractedEmail = email || message.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/)?.[0];
+
+    // --- MNDA / DocuSeal signing trigger ---
+    // [START_SIGNING] is left in the reply for the frontend to detect and render
+    // the signing link via POST /api/mnda. The server does not create the submission
+    // here so the frontend can surface a clickable signing URL from the response.
+    // (No server-side action needed in this path.)
 
     if (extractedEmail) {
       const fullHistory = [

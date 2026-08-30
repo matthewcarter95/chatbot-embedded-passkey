@@ -185,12 +185,21 @@ window.sendMessage = async function sendMessage() {
     const hasMeetingTrigger = reply.includes('[SCHEDULE_MEETING]');
     reply = reply.replace(/\[SCHEDULE_MEETING\]/g, '').trim();
 
+    // Check for MNDA / DocuSeal signing trigger
+    const hasSigningTrigger = reply.includes('[START_SIGNING]');
+    reply = reply.replace(/\[START_SIGNING\]/g, '').trim();
+
     conversationHistory.push({ role: 'assistant', content: reply });
     appendMessage(reply, 'assistant');
 
     // Auto-open inline meeting scheduler when AI detects scheduling intent
     if (hasMeetingTrigger) {
       setTimeout(() => showInlineScheduler(), 500);
+    }
+
+    // Start MNDA e-sign process when the AI offers one
+    if (hasSigningTrigger) {
+      setTimeout(() => startMndaSigning(), 500);
     }
   } catch (err) {
     appendMessage('Sorry, something went wrong. Please try again.', 'assistant error');
@@ -310,6 +319,41 @@ window.closeInlineScheduler = function closeInlineScheduler() {
   inputBar.classList.remove('scheduler-active');
   embed.innerHTML = '';
 };
+
+// ---------------------------------------------------------------------------
+// MNDA / DocuSeal signing
+// ---------------------------------------------------------------------------
+async function startMndaSigning() {
+  if (!currentUser?.email) return;
+  const headers = { 'Content-Type': 'application/json' };
+  if (currentUser.accessToken) headers['Authorization'] = `Bearer ${currentUser.accessToken}`;
+
+  try {
+    const res = await fetch(`${API_BASE}/api/mnda`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ email: currentUser.email, name: currentUser.email.split('@')[0] })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not start the signing process');
+
+    // data contains e.g. { id, url } for the submission
+    const signingUrl = data.url || data.submission_url;
+    const box = document.getElementById('chatBox');
+    const div = document.createElement('div');
+    div.className = 'message assistant signing';
+    if (signingUrl) {
+      div.innerHTML = `<div style="margin-bottom:8px;"><strong>MNDA ready to sign</strong><br><span style="font-size:13px;color:var(--muted);">A mutual NDA has been created for you and DVLY. Open the document below to review and sign.</span></div><a class="btn-sign" href="${signingUrl}" target="_blank" rel="noopener">✍️ Review &amp; sign the MNDA</a>`;
+    } else {
+      div.innerHTML = `<div><strong>MNDA created.</strong><br><span style="font-size:13px;color:var(--muted);">Your signing document was created successfully. We&rsquo;ve emailed you to complete it.</span></div>`;
+    }
+    box.appendChild(div);
+    box.scrollTop = box.scrollHeight;
+  } catch (err) {
+    appendMessage('I couldn\'t start the signing process just yet — I\'ll note it for after our meeting.', 'assistant error');
+    console.warn('MNDA start failed:', err.message);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Base64URL helpers
