@@ -210,6 +210,7 @@ exports.handler = async (event) => {
             ...(firstname ? { firstname } : {}),
             ...(lastname ? { lastname } : {}),
             ...(clientCompany ? { company: clientCompany } : {}),
+            ...(clientTitle ? { jobtitle: clientTitle } : {}),
             hs_lead_status: 'OPEN',
             lifecyclestage: 'lead',
             acquisition_channel: 'DVLY Solutions Chatbot'
