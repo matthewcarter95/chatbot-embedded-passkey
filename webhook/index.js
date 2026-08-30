@@ -135,35 +135,69 @@ function baseDomain(domain) {
   return labels.slice(-2).join('.');
 }
 
-function companyFromDomain(domain) {
-  if (!domain) return null;
-  if (PERSONAL_DOMAINS.has(domain)) return null;
-  // Take the leftmost meaningful label, title-case it, and drop the TLD.
-  const labels = domain.split('.');
-  const name = labels.slice(0, -1).map(part => part.charAt(0).toUpperCase() + part.slice(1)).join('');
-  return name || null;
+/**
+ * Normalize a name/domain label for fuzzy comparison: lowercase, drop punctuation,
+ * spaces and common company suffixes so "Aero-Fabrics LLC", "aerofabrics.io" and
+ * "Aerofabrics Inc" all collapse to "aerofabrics".
+ */
+function normalizeForMatch(raw) {
+  if (!raw) return '';
+  return String(raw)
+    .toLowerCase()
+    .replace(COMPANY_SUFFIXES, '')
+    .replace(/[^a-z0-9]/gi, '')
+    .replace(/\s+/g, '')
+    .trim();
 }
 
 function cleanCompanyName(raw) {
   if (!raw) return null;
   const cleaned = String(raw).trim().replace(/\s+/g, ' ');
-  // Strip trailing inc/llc/etc for the canonical base name, but keep the option to show variants
-  const withoutSuffix = cleaned.replace(COMPANY_SUFFIXES, '').trim();
-  return withoutSuffix || cleaned;
+  // Strip trailing inc/llc/etc for the canonical base name
+  return cleaned.replace(COMPANY_SUFFIXES, '').trim() || cleaned;
 }
 
 /**
- * Prefer the company name typed into the MNDA; fall back to an email-domain guess.
+ * Extract the meaningful label(s) of an email domain for matching, e.g.
+ * "jane.co.uk@acme" -> "acme.co.uk"/token "acme"; personal/social domains -> null.
  */
-function resolveCompanyName(mndaCompanyName, email) {
-  const fromMnda = mndaCompanyName ? cleanCompanyName(mndaCompanyName) : null;
-  if (fromMnda) return { name: fromMnda, source: 'mnda', original: mndaCompanyName };
+function domainTokensForMatch(domain) {
+  if (!domain) return [];
+  const labels = domain.split('.');
+  const publicSuffixLen =
+    labels.length >= 3 && ['co', 'com', 'org', 'net', 'gov', 'ac', 'edu'].includes(labels[labels.length - 2])
+      ? 2
+      : 1;
+  const domainToken = labels[labels.length - 1 - publicSuffixLen] || '';
+  const tokens = new Set(domainToken ? [normalizeForMatch(domainToken)] : []);
+  // Also index registered domain portion (e.g. acme.co.uk -> "acmeco")
+  const base = normalizeForMatch(baseDomain(domain) || domain);
+  if (base && base.length > 2) tokens.add(base);
+  return [...tokens];
+}
 
+/**
+ * Decide whether the signer's email domain corresponds to the company named in the
+ * MNDA. Returns { domainMatched, personal, mndaName, domainToken, tokens }.
+ */
+function evaluateCompanyMatch(mndaCompanyName, email) {
+  const mndaName = mndaCompanyName ? cleanCompanyName(mndaCompanyName) : null;
   const domain = domainFromEmail(email);
-  const fromDomain = companyFromDomain(domain);
-  if (fromDomain) return { name: fromDomain, source: 'domain', domain };
+  const personal = !!(domain && PERSONAL_DOMAINS.has(domain));
 
-  return { name: null, source: 'none', domain };
+  if (personal || !domain || !mndaName) {
+    return { matched: false, personal, mndaName, domain, tokens: [], reason: personal ? 'personal-domain' : 'no-company-key' };
+  }
+
+  const tokens = domainTokensForMatch(domain);
+  const companyNorm = normalizeForMatch(mndaName);
+  // Match if any domain token appears inside the normalized company name, or the
+  // normalized company name appears inside a domain token (handles gTLD prefixes).
+  const matched = companyNorm.length >= 2 && tokens.some(t =>
+    t.length >= 3 && (companyNorm.includes(t) || t.includes(companyNorm))
+  );
+
+  return { matched, personal, mndaName, domain, tokens, companyNorm, reason: matched ? 'matched' : 'domain-mismatch' };
 }
 
 // ---------------------------------------------------------------------------
@@ -200,7 +234,11 @@ async function findCompanyByNameOrDomain(name, domain) {
 async function createCompany({ name, domain, mndaDate }) {
   const properties = { name };
   if (domain) properties.domain = baseDomain(domain);
-  if (mndaDate) properties.mnda_signed_date = new Date(mndaDate).getTime();
+  if (mndaDate) {
+    // A signed date always implies the NDA is in place; keep the two in lockstep.
+    properties.mnda_in_place = 'true';
+    properties.mnda_signed_date = new Date(mndaDate).getTime();
+  }
   const res = await axios.post(
     'https://api.hubapi.com/crm/v3/objects/companies',
     { properties },
@@ -228,14 +266,19 @@ async function updateCompany(companyId, properties) {
   return res.data;
 }
 
-// associationTypeId 440 = Company to Contact (HUBSPOT_DEFINED)
+// Create Company->Contact association (v3 batch create; associationTypeId 440 = company_to_contact)
 async function associateCompanyToContact(companyId, contactId) {
-  const res = await axios.put(
-    `https://api.hubapi.com/crm/v3/objects/companies/${companyId}/associations/contacts/${contactId}/440`,
-    {},
+  const res = await axios.post(
+    'https://api.hubapi.com/crm/v3/associations/company/contact/batch/create',
+    {
+      inputs: [
+        { from: { id: String(companyId) }, to: { id: String(contactId) }, type: 'company_to_contact' }
+      ]
+    },
     {
       headers: {
-        Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`
+        Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
+        'Content-Type': 'application/json'
       }
     }
   );
@@ -250,7 +293,7 @@ async function createCompanyNote(companyId, noteHtml) {
       associations: [
         {
           to: { id: String(companyId) },
-          types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 343 }] // Note to Company
+          types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 190 }] // Note to Company
         }
       ]
     },
@@ -395,15 +438,20 @@ exports.handler = async (event) => {
     (Array.isArray(data.submissions) ? data.submissions[0]?.url : null) ||
     null;
 
-  // Resolve company name: prefer MNDA, fall back to email-domain guess.
-  const companyName = resolveCompanyName(clientCompany, email);
+  // Evaluate the email-domain <-> MNDA-company firewall. We only build a HubSpot
+  // Company object when the signer's email domain credibly matches the company named
+  // in the MNDA. Otherwise (social/personal email, or a domain mismatch) the MNDA is
+  // recorded on the contact record only.
   const mndaDate = clientSignatureDate || null;
-
-  // The signed MNDA (the document that IS the legal agreement) is authoritative for the
-  // company record's MNDA status. We set mnda_in_place=true and mnda_signed_date on the
-  // HubSpot Company object (when companies scope + property exist), and associate the contact.
+  const companyMatch = evaluateCompanyMatch(clientCompany, email);
   const companyPropsEnabled = process.env.HUBSPOT_COMPANIES_ENABLED === 'true';
   const companySecurityEnabled = process.env.HUBSPOT_MNDA_DATE_ENABLED === 'true';
+  const buildCompany = companyPropsEnabled && companyMatch.matched && !!companyMatch.mndaName;
+
+  console.log(
+    `MNDA company eval: matched=${companyMatch.matched} reason=${companyMatch.reason} ` +
+    `company="${companyMatch.mndaName}" domain=${companyMatch.domain} -> buildCompany=${buildCompany}`
+  );
 
   try {
     // 1. Ensure contact exists (needed as the anchor/association point)
@@ -415,7 +463,7 @@ exports.handler = async (event) => {
       if (firstname) props.firstname = firstname;
       if (lastname) props.lastname = lastname;
       if (clientTitle) props.jobtitle = clientTitle;
-      if (companyName.name) props.company = companyName.name;
+      if (buildCompany && companyMatch.mndaName) props.company = companyMatch.mndaName;
       await updateContact(contactId, props);
     } else {
       console.warn(`No HubSpot contact found for ${email} — creating one`);
@@ -426,7 +474,7 @@ exports.handler = async (event) => {
             email,
             ...(firstname ? { firstname } : {}),
             ...(lastname ? { lastname } : {}),
-            ...(companyName.name ? { company: companyName.name } : {}),
+            ...(buildCompany && companyMatch.mndaName ? { company: companyMatch.mndaName } : {}),
             ...(clientTitle ? { jobtitle: clientTitle } : {}),
             hs_lead_status: 'OPEN',
             lifecyclestage: 'lead',
@@ -443,31 +491,51 @@ exports.handler = async (event) => {
       contactId = createRes.data.id;
     }
 
-    // 2. Record MNDA status on the HubSpot Company object (if enabled + scoped)
+    // 2. Build the HubSpot Company object + MNDA status, ONLY on a verified domain match.
     let companyId = null;
     let companyCount = 0;
-    if (companyPropsEnabled) {
-      let company = companyName.name
-        ? await findCompanyByNameOrDomain(companyName.name, companyName.domain)
-        : null;
+    if (buildCompany) {
+      const mndaName = companyMatch.mndaName;
+      const domain = companyMatch.domain;
+      let company = await findCompanyByNameOrDomain(mndaName, domain);
       if (company && !company.__unavailable) {
         companyId = company.id;
         const props = {};
-        if (companyName.domain) props.domain = baseDomain(companyName.domain);
-        if (companySecurityEnabled && mndaDate) props.mnda_signed_date = new Date(mndaDate).getTime();
+        if (domain) props.domain = baseDomain(domain);
+        if (companySecurityEnabled && mndaDate) {
+          // Signed date always implies NDA-in-place; keep the two properties in lockstep.
+          props.mnda_in_place = 'true';
+          props.mnda_signed_date = new Date(mndaDate).getTime();
+        }
         if (Object.keys(props).length) await updateCompany(companyId, props);
-      } else if (companyName.name && (!company || company.__unavailable !== true)) {
+      } else if (!company) {
+        // No existing company found — create one.
         try {
           const created = await createCompany({
-            name: companyName.name,
-            domain: companyName.domain,
+            name: mndaName,
+            domain,
             mndaDate: companySecurityEnabled ? mndaDate : null
           });
           companyId = created.id;
           companyCount = 1;
         } catch (e) {
-          // Match attempt may have failed (e.g. wrong name); try creating even if search errored
           console.warn('Company create attempt failed:', e.response?.data?.message || e.message);
+        }
+      } else {
+        // Search errored (e.g. scope/network) — best-effort direct create.
+        console.warn('Company search unavailable; attempting direct create');
+        try {
+          const created = await createCompany({
+            name: mndaName,
+            domain,
+            mndaDate: companySecurityEnabled ? mndaDate : null
+          });
+          if (created.id) {
+            companyId = created.id;
+            companyCount = 1;
+          }
+        } catch (e) {
+          console.warn('Company direct create failed:', e.response?.data?.message || e.message);
         }
       }
 
@@ -477,13 +545,15 @@ exports.handler = async (event) => {
         );
       }
     } else {
-      // Fallback: companies scope not yet enabled — still set string on contact (done above)
-      console.log('HUBSPOT_COMPANIES_ENABLED=false — skipping HubSpot Company object');
+      console.log(
+        `MNDA recorded on contact only (buildCompany=false; reason=${companyMatch.reason}); ` +
+        'no HubSpot Company object created.'
+      );
     }
 
-    // 3. Attach the MNDA note. On the contact always; on the company when available.
+    // 3. Attach the MNDA note. On the contact always; on the company when one was created.
     const noteHtml = buildNoteHtml({
-      clientName, clientTitle, clientCompany: companyName.name, clientSignatureDate,
+      clientName, clientTitle, clientCompany: companyMatch.mndaName || clientCompany, clientSignatureDate,
       signatureUrl, documentName: document?.name, documentUrl: document?.url, submissionUrl
     });
     await createNote(contactId, noteHtml).catch(e => console.error('Contact note error:', e.message));
@@ -493,7 +563,7 @@ exports.handler = async (event) => {
 
     return {
       statusCode: 200,
-      body: JSON.stringify({ ok: true, contactId, companyId, companyCount, created: !contact })
+      body: JSON.stringify({ ok: true, contactId, companyId, companyCount, created: !contact, buildCompany })
     };
   } catch (err) {
     console.error('HubSpot update error:', err.response?.data || err.message);
