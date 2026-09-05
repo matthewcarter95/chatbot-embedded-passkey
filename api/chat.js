@@ -5,6 +5,7 @@ const hubspot = require('./hubspot');
 
 const AUTH0_DOMAIN = process.env.AUTH0_DOMAIN;
 const AUTH0_AUDIENCE = process.env.AUTH0_AUDIENCE;
+const AUTH0_CLIENT_ID = process.env.AUTH0_CLIENT_ID;
 const BEDROCK_MODEL_ID = process.env.BEDROCK_MODEL_ID || 'amazon.nova-pro-v1:0';
 const KB_ID = process.env.KNOWLEDGE_BASE_ID || 'FLXEMJCBC7';
 const AWS_REGION = process.env.AWS_REGION || 'us-east-1';
@@ -146,17 +147,62 @@ module.exports = async function chatHandler(req, res) {
   const authenticated = !!payload;
   const userId = payload?.sub ?? null;
 
-  const { message, email, history } = req.body ?? {};
+  const { message, email, idToken, history } = req.body ?? {};
   if (!message || typeof message !== 'string') {
     return res.status(400).json({ error: 'message is required' });
   }
 
+  // The token is the authoritative source of the visitor's identity. Never ask a
+  // signed-in user for their email — derive it from the verified tokens.
+  // 1) id_token (sent by frontend) carries `email`; verify & prefer it.
+  // 2) access_token claims may also include `email`; fall back to it.
+  // 3) body `email` is last-resort (e.g. raw @ in the message / anonymous payload).
+  let idPayload = null;
+  if (idToken && typeof idToken === 'string') {
+    try {
+      ({ payload: idPayload } = await jwtVerify(idToken, getJwks(), {
+        issuer: `https://${AUTH0_DOMAIN}/`,
+        audience: AUTH0_CLIENT_ID || ''
+      }));
+    } catch {
+      idPayload = null;
+    }
+  }
+
+  const tokenEmail = idPayload?.email || payload?.email || null;
+  const sessionEmail = tokenEmail || email || null;
+
   // --- Build system prompt based on auth state ---
   let systemPrompt = SYSTEM_PROMPT;
   if (authenticated) {
-    systemPrompt += `\n\nSESSION: The visitor is authenticated.\n- Auth0 user ID: ${userId}\n- Email: ${email ?? 'unknown'}`;
+    systemPrompt += `\n\nSESSION: The visitor is authenticated.\n- Auth0 user ID: ${userId}\n- Email: ${sessionEmail ?? 'unknown'}`;
   } else {
     systemPrompt += '\n\nSESSION: The visitor is browsing anonymously. If they ask about account-specific information, let them know they can sign in.';
+    if (email) {
+      systemPrompt += `\n- Email provided: ${email}`;
+    }
+  }
+
+  // --- CRM MNDA awareness: if we know the authenticated visitor's email, look up
+  // whether their company has a signed MNDA and surface it so the agent never has
+  // to ask. mnda_in_place / mnda_signed_date are Company-level properties keyed by
+  // the email's domain. ---
+  if (authenticated && sessionEmail) {
+    try {
+      const mnda = await hubspot.getCompanyMndaStatus(sessionEmail);
+      if (mnda) {
+        const signedDate = mnda.mndaSignedDate
+          ? new Date(Number(mnda.mndaSignedDate)).toISOString().slice(0, 10)
+          : null;
+        systemPrompt += `\n\nCRM CONTEXT: The visitor's company (${mnda.companyName || mnda.domain || 'n/a'}) has ${
+          mnda.mndaInPlace
+            ? `a signed MNDA${signedDate ? ` (signed ${signedDate})` : ' on file'}. You may discuss confidential material with them freely.`
+            : 'no signed MNDA on file yet. You may discuss general information, but if they want to go into confidential/proprietary detail, you can offer to start the MNDA e-sign process ([START_SIGNING]).'
+        }`;
+      }
+    } catch (err) {
+      console.warn('MNDA status lookup failed:', err.message);
+    }
   }
 
   // --- Retrieve IDPro BoK context ---
@@ -188,12 +234,19 @@ module.exports = async function chatHandler(req, res) {
     // turns exist in the current request's history.
     const userMessage = (message || '').toLowerCase();
     const hasExplicitSchedulingIntent = /\b(schedule|book|set up a (?:call|meeting|demo)|let'?s (?:talk|meet|get on a call)|meeting|call|demo)\b/.test(userMessage);
-    const finalReply = !hasExplicitSchedulingIntent && reply.includes('[SCHEDULE_MEETING]')
-      ? reply.replace(/\[SCHEDULE_MEETING\]/g, '').trim()
-      : reply;
+    let finalReply = reply;
+    if (hasExplicitSchedulingIntent) {
+      // User explicitly asked to meet — the widget must render. Don't rely on the
+      // model reliably emitting the marker; inject it if it's missing so the inline
+      // scheduler always appears on an explicit request.
+      if (!finalReply.includes('[SCHEDULE_MEETING]')) finalReply += '\n\n[SCHEDULE_MEETING]';
+    } else {
+      // No explicit intent — never present a scheduler regardless of what the model wrote.
+      finalReply = finalReply.replace(/\[SCHEDULE_MEETING\]/g, '').trim();
+    }
 
-    // Extract email from body, token, or message text
-    const extractedEmail = email || message.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/)?.[0];
+    // Authoritative email comes from the verified JWT first, then request body, then message text.
+    const extractedEmail = sessionEmail || message.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/)?.[0];
 
     // --- MNDA / DocuSeal signing trigger ---
     // [START_SIGNING] is left in the reply for the frontend to detect and render

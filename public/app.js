@@ -172,6 +172,7 @@ window.sendMessage = async function sendMessage() {
       body: JSON.stringify({
         message,
         email: currentUser?.email ?? null,
+        idToken: currentUser?.idToken ?? null,
         history: conversationHistory.slice(0, -1) // prior turns only
       })
     });
@@ -213,9 +214,10 @@ window.sendMessage = async function sendMessage() {
 // ---------------------------------------------------------------------------
 function setUser(email, tokenData) {
   const accessToken = tokenData.access_token;
-  currentUser = { email, sub: tokenData.user_id ?? tokenData.sub, accessToken };
+  const idToken = tokenData.id_token ?? null;
+  currentUser = { email, sub: tokenData.user_id ?? tokenData.sub, accessToken, idToken };
   localStorage.setItem('dvly_access_token', accessToken);
-  localStorage.setItem('dvly_user', JSON.stringify({ email, sub: currentUser.sub }));
+  localStorage.setItem('dvly_user', JSON.stringify({ email, sub: currentUser.sub, idToken }));
   showChatView();
 }
 
@@ -392,7 +394,7 @@ document.addEventListener('DOMContentLoaded', () => {
   if (savedToken && savedUser) {
     try {
       const u = JSON.parse(savedUser);
-      currentUser = { ...u, accessToken: savedToken };
+      currentUser = { ...u, email: u.email, sub: u.sub, accessToken: savedToken, idToken: u.idToken ?? null };
       showChatView();
     } catch {
       showLoginView();
