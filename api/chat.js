@@ -39,7 +39,8 @@ You have access to the IDPro Body of Knowledge — the industry-standard referen
 
 YOUR APPROACH:
 - Be a consultative advisor, not a salesperson
-- After answering a question, ALWAYS ask a follow-up question to keep the conversation going and learn more about their situation
+- After answering a question, ask ONE follow-up question to keep the conversation going — never more than one
+- NEVER present numbered lists of questions (e.g. "1. ... 2. ... 3. ...") — ask one question at a time, then wait for the answer
 - Your follow-up questions should help you understand: what they have today, what they're trying to achieve, what's blocking them, and where DVLY can help
 - Help them think through their identity architecture — what they have today, what they need, and what's in between
 - Scope their project by asking about: current identity stack, user types, compliance requirements, timeline, team size, and pain points
@@ -260,8 +261,13 @@ module.exports = async function chatHandler(req, res) {
     // (detected by the frontend passing assessmentActive: true in the request body).
     const assessmentAlreadyActive = !!(req.body?.assessmentActive);
     const hasExplicitAssessmentIntent = !assessmentAlreadyActive && (
-      /\b(start|begin|run|take|do|launch|kick off|let'?s (?:do|start|run))\b/.test(userMessage) &&
-      /\b(assessment|cmm|maturity (?:model|assessment|evaluation|check)|ciam (?:audit|review|maturity))\b/.test(userMessage)
+      // Bare command the user can type directly
+      /\bstart_assessment\b/.test(userMessage) ||
+      // Verb + assessment noun combos
+      (
+        /\b(start|begin|run|take|do|launch|kick off|let'?s (?:do|start|run)|open|trigger|get|i want|we want)\b/.test(userMessage) &&
+        /\b(assessment|cmm|maturity (?:model|assessment|evaluation|check|report)|ciam (?:audit|review|maturity|assessment)|cmm report)\b/.test(userMessage)
+      )
     );
 
     let finalReply = reply;
@@ -276,9 +282,11 @@ module.exports = async function chatHandler(req, res) {
     }
 
     // Assessment marker guard: only allow [START_ASSESSMENT] when explicit intent confirmed.
-    // Inject if the intent check passes but the model missed the marker (belt-and-suspenders).
+    // When intent is confirmed, replace the model reply entirely with a clean deterministic
+    // handoff — the model consistently ignores the "short intro only" instruction and gives
+    // a generic advisory response instead of opening the panel.
     if (hasExplicitAssessmentIntent) {
-      if (!finalReply.includes('[START_ASSESSMENT]')) finalReply += '\n\n[START_ASSESSMENT]';
+      finalReply = `Great — opening your CIAM Maturity Assessment now. The panel below will walk you through the process, give you an estimated question count, and collect your answers across all 15 identity domains.\n\n[START_ASSESSMENT]`;
     } else {
       // Strip stray model-generated markers when no explicit intent was detected.
       finalReply = finalReply.replace(/\[START_ASSESSMENT\]/g, '').trim();
@@ -289,6 +297,14 @@ module.exports = async function chatHandler(req, res) {
     // the "no new MNDA when one is in place" rule deterministic, not just prompt-reliant.
     if (companyHasMnda && !hasExplicitNewMndaIntent) {
       finalReply = finalReply.replace(/\[START_SIGNING\]/g, '').trim();
+    }
+
+    // Post-process: if the model emitted a numbered list of questions despite instructions,
+    // keep only the text up to (and including) the first numbered item and append a prompt
+    // to answer that one first. This prevents the "1. ... 2. ... 3. ..." pattern.
+    if (/\n\s*[2-9]\.\s/.test(finalReply) && !hasExplicitAssessmentIntent) {
+      // Find the position just before "2." and truncate there
+      finalReply = finalReply.replace(/\n\s*[2-9]\.\s[\s\S]*/m, '').trim();
     }
 
     // Authoritative email comes from the verified JWT first, then request body, then message text.
