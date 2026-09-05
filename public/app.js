@@ -1,11 +1,21 @@
 'use strict';
 
 const API_BASE = 'https://talk-api.dvlysolutions.com';
+#const ASSESSMENT_API_BASE = 'https://cmm-api.dvlysolutions.com'; // SAM-deployed endpoint
+const ASSESSMENT_API_BASE = 'https://sdfkj9nd4e.execute-api.us-east-1.amazonaws.com/prod/api/assessment';
 const AUTH0_DOMAIN = window.AUTH0_CONFIG?.domain;
 const CLIENT_ID = window.AUTH0_CONFIG?.clientId;
 
 let currentUser = null;         // { email, sub, accessToken }
 let conversationHistory = [];   // [{ role, content }]
+
+// Assessment state
+let assessmentState = {
+  active: false,
+  assessmentId: null,
+  status: null,          // 'scoping' | 'active' | 'complete'
+  domainScores: {},
+};
 
 // ---------------------------------------------------------------------------
 // Passkey signup
@@ -173,7 +183,8 @@ window.sendMessage = async function sendMessage() {
         message,
         email: currentUser?.email ?? null,
         idToken: currentUser?.idToken ?? null,
-        history: conversationHistory.slice(0, -1) // prior turns only
+        history: conversationHistory.slice(0, -1), // prior turns only
+        assessmentActive: assessmentState.active,  // guard: prevent double-trigger
       })
     });
 
@@ -190,6 +201,11 @@ window.sendMessage = async function sendMessage() {
     const hasSigningTrigger = reply.includes('[START_SIGNING]');
     reply = reply.replace(/\[START_SIGNING\]/g, '').trim();
 
+    // Check for CMM assessment trigger (either via marker in reply or explicit flag from API)
+    const hasAssessmentMarker = reply.includes('[START_ASSESSMENT]');
+    reply = reply.replace(/\[START_ASSESSMENT\]/g, '').trim();
+    const hasAssessmentTrigger = hasAssessmentMarker || data.hasAssessmentTrigger;
+
     conversationHistory.push({ role: 'assistant', content: reply });
     appendMessage(reply, 'assistant');
 
@@ -201,6 +217,11 @@ window.sendMessage = async function sendMessage() {
     // Start MNDA e-sign process when the AI offers one
     if (hasSigningTrigger) {
       setTimeout(() => startMndaSigning(), 500);
+    }
+
+    // Open CMM assessment panel when AI detects assessment intent
+    if (hasAssessmentTrigger && !assessmentState.active) {
+      setTimeout(() => startAssessment(), 500);
     }
   } catch (err) {
     appendMessage('Sorry, something went wrong. Please try again.', 'assistant error');
@@ -358,6 +379,224 @@ async function startMndaSigning() {
 }
 
 // ---------------------------------------------------------------------------
+// CMM Assessment Panel
+// ---------------------------------------------------------------------------
+
+/**
+ * Initialise a new assessment session with the CMM API and open the panel.
+ */
+window.startAssessment = async function startAssessment() {
+  if (assessmentState.active) return; // already running
+
+  const panel = document.getElementById('assessmentPanel');
+  const inputBar = document.getElementById('chatInputBar');
+  if (!panel) return;
+
+  // Show loading state
+  panel.classList.add('active');
+  if (inputBar) inputBar.classList.add('assessment-active');
+  setAssessmentPanelState('loading');
+
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (currentUser?.accessToken) headers['Authorization'] = `Bearer ${currentUser.accessToken}`;
+
+    const res = await fetch(`${ASSESSMENT_API_BASE}/api/assessment`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        action: 'init',
+        email: currentUser?.email ?? null,
+        subscriptions: currentUser?.subscriptions ?? [], // placeholder — not yet populated
+      })
+    });
+
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to start assessment');
+
+    assessmentState = {
+      active: true,
+      assessmentId: data.assessmentId,
+      status: data.status,
+      domainScores: data.domainScores || {},
+    };
+
+    setAssessmentPanelState('active');
+    appendAssessmentMessage(data.reply, 'bot');
+    panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+
+  } catch (err) {
+    setAssessmentPanelState('error');
+    console.warn('Assessment init failed:', err.message);
+    appendAssessmentMessage(
+      'I wasn\'t able to start the assessment right now — please try again in a moment.',
+      'bot error'
+    );
+  }
+};
+
+/**
+ * Send a user message in the assessment flow.
+ */
+window.sendAssessmentMessage = async function sendAssessmentMessage() {
+  if (!assessmentState.active || !assessmentState.assessmentId) return;
+
+  const input = document.getElementById('assessmentInput');
+  const message = (input?.value || '').trim();
+  if (!message) return;
+
+  input.value = '';
+  appendAssessmentMessage(message, 'user');
+  setAssessmentTypingIndicator(true);
+
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (currentUser?.accessToken) headers['Authorization'] = `Bearer ${currentUser.accessToken}`;
+
+    const res = await fetch(`${ASSESSMENT_API_BASE}/api/assessment`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        action: 'turn',
+        assessmentId: assessmentState.assessmentId,
+        message,
+        email: currentUser?.email ?? null,
+      })
+    });
+
+    const data = await res.json();
+    setAssessmentTypingIndicator(false);
+    if (!res.ok) throw new Error(data.error || 'Assessment turn failed');
+
+    assessmentState.status = data.status;
+    assessmentState.domainScores = data.domainScores || assessmentState.domainScores;
+
+    appendAssessmentMessage(data.reply, 'bot');
+
+    if (data.status === 'complete') {
+      setAssessmentPanelState('complete');
+    }
+
+    // Update domain score sidebar if any scores came back
+    if (Object.keys(assessmentState.domainScores).length) {
+      renderDomainScores(assessmentState.domainScores);
+    }
+
+  } catch (err) {
+    setAssessmentTypingIndicator(false);
+    appendAssessmentMessage('Something went wrong — please try again.', 'bot error');
+    console.warn('Assessment turn failed:', err.message);
+  }
+};
+
+/**
+ * Close the assessment panel (does NOT cancel the session — it can be resumed).
+ */
+window.closeAssessmentPanel = function closeAssessmentPanel() {
+  const panel = document.getElementById('assessmentPanel');
+  const inputBar = document.getElementById('chatInputBar');
+  if (panel) panel.classList.remove('active');
+  if (inputBar) inputBar.classList.remove('assessment-active');
+  // Keep assessmentState intact so the user can reopen and resume
+};
+
+/**
+ * Reopen the assessment panel if a session is in progress.
+ */
+window.reopenAssessmentPanel = function reopenAssessmentPanel() {
+  if (!assessmentState.active) return;
+  const panel = document.getElementById('assessmentPanel');
+  const inputBar = document.getElementById('chatInputBar');
+  if (panel) panel.classList.add('active');
+  if (inputBar) inputBar.classList.add('assessment-active');
+  panel?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+};
+
+// ---------------------------------------------------------------------------
+// Assessment panel UI helpers
+// ---------------------------------------------------------------------------
+
+function setAssessmentPanelState(state) {
+  const loading = document.getElementById('assessmentLoading');
+  const chat    = document.getElementById('assessmentChat');
+  const inputWrap = document.getElementById('assessmentInputWrap');
+  const complete  = document.getElementById('assessmentComplete');
+
+  if (loading)  loading.classList.toggle('hidden', state !== 'loading');
+  if (chat)     chat.classList.toggle('hidden', state === 'loading');
+  if (inputWrap) inputWrap.classList.toggle('hidden', state === 'loading' || state === 'complete');
+  if (complete) complete.classList.toggle('hidden', state !== 'complete');
+}
+
+function appendAssessmentMessage(text, role) {
+  const box = document.getElementById('assessmentChatBox');
+  if (!box) return;
+
+  const div = document.createElement('div');
+  div.className = `assessment-message ${role}`;
+
+  // Render markdown-lite: bold (**text**), line breaks, bullet points
+  div.innerHTML = renderMarkdownLite(text);
+
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+}
+
+function setAssessmentTypingIndicator(show) {
+  const indicator = document.getElementById('assessmentTyping');
+  if (indicator) indicator.classList.toggle('hidden', !show);
+}
+
+function renderDomainScores(domainScores) {
+  const container = document.getElementById('assessmentDomainScores');
+  if (!container) return;
+
+  const html = Object.entries(domainScores)
+    .sort((a, b) => (a[1].score ?? 0) - (b[1].score ?? 0))
+    .map(([domain, info]) => {
+      const score = info.score ?? 0;
+      const band = info.band ?? '—';
+      const pct = Math.round(((score + 5) / 10) * 100);
+      const colour = score < -1 ? '#da1e28' : score < 1 ? '#f1c21b' : '#24a148';
+      return `
+        <div class="domain-score-row">
+          <span class="domain-name">${domain}</span>
+          <div class="domain-bar-wrap">
+            <div class="domain-bar" style="width:${pct}%;background:${colour}"></div>
+          </div>
+          <span class="domain-band">${score >= 0 ? '+' : ''}${score.toFixed(1)} ${band}</span>
+        </div>`;
+    }).join('');
+
+  container.innerHTML = html || '<p class="no-scores">Scores will appear as you complete each domain.</p>';
+}
+
+/**
+ * Minimal markdown renderer: bold, line breaks, bullet lists.
+ * Kept intentionally small — no external dependency.
+ */
+function renderMarkdownLite(text) {
+  if (!text) return '';
+  return text
+    // Escape HTML first
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    // Bold **text**
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    // Bullet lines starting with •, -, or *
+    .replace(/^[•\-\*] (.+)$/gm, '<li>$1</li>')
+    // Wrap consecutive <li> in <ul>
+    .replace(/(<li>.*<\/li>(\n|$))+/g, m => `<ul>${m}</ul>`)
+    // Horizontal rule ---
+    .replace(/^---$/gm, '<hr>')
+    // Double newlines → paragraph breaks
+    .replace(/\n\n/g, '</p><p>')
+    // Single newlines → <br>
+    .replace(/\n/g, '<br>')
+    // Wrap in paragraph
+    .replace(/^/, '<p>').replace(/$/, '</p>');
+}
+
+// ---------------------------------------------------------------------------
 // Base64URL helpers
 // ---------------------------------------------------------------------------
 function base64UrlToBuffer(b64url) {
@@ -387,6 +626,29 @@ document.addEventListener('DOMContentLoaded', () => {
       sendMessage();
     }
   });
+
+  // Enter key sends assessment turn
+  const asmtInput = document.getElementById('assessmentInput');
+  if (asmtInput) {
+    asmtInput.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendAssessmentMessage();
+      }
+    });
+  }
+
+  // Show/hide "Resume Assessment" button based on panel visibility
+  const assessmentPanelEl = document.getElementById('assessmentPanel');
+  const resumeBtn = document.getElementById('resumeAssessmentBtn');
+  if (assessmentPanelEl && resumeBtn) {
+    const observer = new MutationObserver(() => {
+      const isOpen = assessmentPanelEl.classList.contains('active');
+      const isActive = assessmentState?.active;
+      resumeBtn.classList.toggle('visible', isActive && !isOpen);
+    });
+    observer.observe(assessmentPanelEl, { attributes: true, attributeFilter: ['class'] });
+  }
 
   // Restore session if token exists
   const savedToken = localStorage.getItem('dvly_access_token');

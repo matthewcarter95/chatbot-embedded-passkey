@@ -68,7 +68,18 @@ MUTUAL NDA (MNDA):
 - If the user asks how to get an MNDA in place, or wants to share confidential info and asks for protection, offer to start the e-sign process
 - Include the marker [START_SIGNING] in your reply when the user explicitly requests an MNDA or asks to sign one (e.g. "how do we get an MNDA in place?", "let's sign an NDA", "I need to send confidential details")
 - When you include [START_SIGNING], briefly explain the MNDA protects both parties and how the e-sign works. The signing UI will appear automatically
-- Do NOT trigger [START_SIGNING] for a mere mention of NDA in passing — it must be an explicit request to actually get one in place`;
+- Do NOT trigger [START_SIGNING] for a mere mention of NDA in passing — it must be an explicit request to actually get one in place
+- IMPORTANT: If the CRM CONTEXT says the visitor's company already has a signed MNDA in place, do NOT offer to start a new MNDA and do NOT trigger [START_SIGNING]. A signed MNDA already covers the company — treat the matter as settled unless the user explicitly asks to sign a new/additional MNDA
+
+CIAM MATURITY ASSESSMENT:
+- DVLY offers a free CIAM Capability Maturity Model (CMM) assessment — a structured interview that benchmarks an organisation's identity posture across 15 domains (Authentication, Authorization, Security & Fraud, Compliance, etc.)
+- The assessment takes ~20–30 conversational turns (~30–45 minutes) and produces a maturity score per domain on a -5 to +5 scale, plus an overall band (Critical → Adaptive)
+- A preview report (top-level domain scores) is always free. A detailed per-capability analysis and PDF report requires a DVLY CMM subscription
+- RULE: Only include [START_ASSESSMENT] when the user explicitly asks to start, run, take, or begin a CIAM maturity assessment, CMM, or maturity evaluation. Phrases like "start the assessment", "run the CMM", "let's do the maturity model", "assess my CIAM", "evaluate my identity maturity" are explicit triggers
+- A user merely asking about their maturity or what the CMM is does NOT trigger [START_ASSESSMENT] — explain it first, then only trigger if they confirm they want to start
+- When you include [START_ASSESSMENT], give a 1–2 sentence warm intro and let the visitor know the assessment panel will open. The assessment UI will appear automatically — do NOT describe the process in detail; the panel handles that
+- Do NOT trigger [START_ASSESSMENT] if one is already in progress in this session`;
+
 
 /**
  * Invoke Bedrock Nova Pro with conversation history.
@@ -186,19 +197,25 @@ module.exports = async function chatHandler(req, res) {
   // --- CRM MNDA awareness: if we know the authenticated visitor's email, look up
   // whether their company has a signed MNDA and surface it so the agent never has
   // to ask. mnda_in_place / mnda_signed_date are Company-level properties keyed by
-  // the email's domain. ---
+  // the email's domain. Always state the finding (match or no company on file) so
+  // the agent can answer "what's my MNDA status?" directly without asking for an
+  // email or guessing. ---
+  let companyHasMnda = false;
   if (authenticated && sessionEmail) {
     try {
       const mnda = await hubspot.getCompanyMndaStatus(sessionEmail);
       if (mnda) {
+        companyHasMnda = mnda.mndaInPlace;
         const signedDate = mnda.mndaSignedDate
           ? new Date(Number(mnda.mndaSignedDate)).toISOString().slice(0, 10)
           : null;
         systemPrompt += `\n\nCRM CONTEXT: The visitor's company (${mnda.companyName || mnda.domain || 'n/a'}) has ${
           mnda.mndaInPlace
-            ? `a signed MNDA${signedDate ? ` (signed ${signedDate})` : ' on file'}. You may discuss confidential material with them freely.`
+            ? `a signed MNDA${signedDate ? ` (signed ${signedDate})` : ' on file'}. You may discuss confidential material with them freely. Do NOT offer to sign a new MNDA or trigger the signing flow — it is already in place. Only if the user explicitly asks to add another MNDA should you offer.`
             : 'no signed MNDA on file yet. You may discuss general information, but if they want to go into confidential/proprietary detail, you can offer to start the MNDA e-sign process ([START_SIGNING]).'
         }`;
+      } else {
+        systemPrompt += `\n\nCRM CONTEXT: The visitor's email domain (${sessionEmail.split('@').pop()}) has no matching company on file in CRM, so no signed MNDA is recorded. If the visitor asks about their MNDA status, tell them there is no MNDA on file yet and you can start the e-sign process ([START_SIGNING]). Do not ask for their email — you know it already (${sessionEmail}).`;
       }
     } catch (err) {
       console.warn('MNDA status lookup failed:', err.message);
@@ -234,6 +251,19 @@ module.exports = async function chatHandler(req, res) {
     // turns exist in the current request's history.
     const userMessage = (message || '').toLowerCase();
     const hasExplicitSchedulingIntent = /\b(schedule|book|set up a (?:call|meeting|demo)|let'?s (?:talk|meet|get on a call)|meeting|call|demo)\b/.test(userMessage);
+    // Explicit request to sign a NEW/additional MNDA — only this overrides a company that already has one.
+    const hasExplicitNewMndaIntent = /\b(new|another|additional|re-sign|renew|update|replace)\b/.test(userMessage) && /\b(mnda|nda|mutual non[- ]?disclosure|non-disclosure)\b/.test(userMessage);
+
+    // Explicit intent to start the CMM assessment:
+    // "start/run/begin/take the assessment/CMM/maturity" or equivalents.
+    // Guard: do NOT trigger if an assessment is already active in this session
+    // (detected by the frontend passing assessmentActive: true in the request body).
+    const assessmentAlreadyActive = !!(req.body?.assessmentActive);
+    const hasExplicitAssessmentIntent = !assessmentAlreadyActive && (
+      /\b(start|begin|run|take|do|launch|kick off|let'?s (?:do|start|run))\b/.test(userMessage) &&
+      /\b(assessment|cmm|maturity (?:model|assessment|evaluation|check)|ciam (?:audit|review|maturity))\b/.test(userMessage)
+    );
+
     let finalReply = reply;
     if (hasExplicitSchedulingIntent) {
       // User explicitly asked to meet — the widget must render. Don't rely on the
@@ -243,6 +273,22 @@ module.exports = async function chatHandler(req, res) {
     } else {
       // No explicit intent — never present a scheduler regardless of what the model wrote.
       finalReply = finalReply.replace(/\[SCHEDULE_MEETING\]/g, '').trim();
+    }
+
+    // Assessment marker guard: only allow [START_ASSESSMENT] when explicit intent confirmed.
+    // Inject if the intent check passes but the model missed the marker (belt-and-suspenders).
+    if (hasExplicitAssessmentIntent) {
+      if (!finalReply.includes('[START_ASSESSMENT]')) finalReply += '\n\n[START_ASSESSMENT]';
+    } else {
+      // Strip stray model-generated markers when no explicit intent was detected.
+      finalReply = finalReply.replace(/\[START_ASSESSMENT\]/g, '').trim();
+    }
+
+    // MNDA marker guard: if the company already has a signed MNDA, never surface the
+    // signing UI unless the user explicitly asks for a new/additional one. This makes
+    // the "no new MNDA when one is in place" rule deterministic, not just prompt-reliant.
+    if (companyHasMnda && !hasExplicitNewMndaIntent) {
+      finalReply = finalReply.replace(/\[START_SIGNING\]/g, '').trim();
     }
 
     // Authoritative email comes from the verified JWT first, then request body, then message text.
@@ -273,7 +319,7 @@ module.exports = async function chatHandler(req, res) {
       });
     }
 
-    return res.json({ response: finalReply, userId });
+    return res.json({ response: finalReply, userId, hasAssessmentTrigger: hasExplicitAssessmentIntent });
   } catch (err) {
     console.error('Bedrock error:', err.name, err.message);
     return res.status(502).json({ error: 'AI service unavailable. Please try again shortly.' });

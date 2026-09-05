@@ -373,6 +373,246 @@
       margin-top: 4px;
     }
     .btn-sign:hover { background: var(--brand-dk); }
+
+    /* ── CMM Assessment Panel ────────────────────── */
+    .assessment-panel {
+      display: none;
+      flex-direction: column;
+      border-top: 2px solid var(--brand);
+      background: #f8faff;
+      max-height: 620px;
+      overflow: hidden;
+    }
+    .assessment-panel.active { display: flex; }
+
+    .assessment-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      background: var(--brand);
+      color: #fff;
+    }
+    .assessment-header-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .assessment-header h3 {
+      font-size: 14px;
+      font-weight: 700;
+      margin: 0;
+    }
+    .assessment-badge {
+      font-size: 10px;
+      background: rgba(255,255,255,0.2);
+      border-radius: 10px;
+      padding: 2px 8px;
+      letter-spacing: 0.5px;
+      text-transform: uppercase;
+    }
+    .btn-assessment-close {
+      background: none;
+      border: none;
+      color: rgba(255,255,255,0.8);
+      font-size: 18px;
+      cursor: pointer;
+      padding: 0;
+      line-height: 1;
+    }
+    .btn-assessment-close:hover { color: #fff; }
+
+    /* Body: two-column on wider screens */
+    .assessment-body {
+      display: flex;
+      flex: 1;
+      overflow: hidden;
+    }
+
+    /* Left: chat transcript */
+    .assessment-chat-col {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    #assessmentLoading {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 120px;
+      color: var(--muted);
+      font-size: 13px;
+      gap: 8px;
+    }
+    #assessmentChat {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      overflow: hidden;
+    }
+    #assessmentChatBox {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 380px;
+    }
+    .assessment-message {
+      max-width: 85%;
+      padding: 9px 13px;
+      border-radius: 10px;
+      font-size: 13px;
+      line-height: 1.55;
+    }
+    .assessment-message p { margin: 0 0 6px; }
+    .assessment-message p:last-child { margin-bottom: 0; }
+    .assessment-message ul { margin: 4px 0 4px 16px; padding: 0; }
+    .assessment-message li { margin-bottom: 2px; }
+    .assessment-message hr { border: none; border-top: 1px solid var(--border); margin: 8px 0; }
+    .assessment-message.user {
+      align-self: flex-end;
+      background: var(--user-bg);
+      color: #fff;
+      border-bottom-right-radius: 3px;
+    }
+    .assessment-message.bot {
+      align-self: flex-start;
+      background: #fff;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-bottom-left-radius: 3px;
+    }
+    .assessment-message.bot.error { color: #da1e28; border-color: #da1e28; }
+
+    /* Typing indicator */
+    #assessmentTyping {
+      align-self: flex-start;
+      padding: 6px 14px;
+      font-size: 12px;
+      color: var(--muted);
+      font-style: italic;
+    }
+
+    /* Input row */
+    #assessmentInputWrap {
+      display: flex;
+      gap: 8px;
+      padding: 10px 16px;
+      border-top: 1px solid var(--border);
+      background: #fff;
+    }
+    #assessmentInput {
+      flex: 1;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 13px;
+      font-size: 13px;
+      outline: none;
+      font-family: inherit;
+    }
+    #assessmentInput:focus { border-color: var(--brand); }
+    .btn-assessment-send {
+      background: var(--brand);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 9px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn-assessment-send:hover { background: var(--brand-dk); }
+
+    /* Completion state */
+    #assessmentComplete {
+      padding: 20px 16px;
+      text-align: center;
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+    #assessmentComplete strong { color: var(--text); font-size: 14px; }
+
+    /* Right sidebar: domain scores */
+    .assessment-scores-col {
+      width: 200px;
+      border-left: 1px solid var(--border);
+      background: #fff;
+      padding: 12px;
+      overflow-y: auto;
+      flex-shrink: 0;
+    }
+    .assessment-scores-col h4 {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: var(--muted);
+      margin: 0 0 10px;
+    }
+    .domain-score-row {
+      margin-bottom: 10px;
+    }
+    .domain-name {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text);
+      display: block;
+      margin-bottom: 3px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .domain-bar-wrap {
+      background: #e0e0e0;
+      border-radius: 3px;
+      height: 5px;
+      overflow: hidden;
+      margin-bottom: 2px;
+    }
+    .domain-bar {
+      height: 100%;
+      border-radius: 3px;
+      transition: width 0.5s ease;
+    }
+    .domain-band {
+      font-size: 10px;
+      color: var(--muted);
+    }
+    .no-scores {
+      font-size: 11px;
+      color: var(--muted);
+      font-style: italic;
+      margin: 0;
+    }
+
+    /* Assessment panel in input bar hides the chat input */
+    .input-bar.assessment-active { display: none; }
+
+    /* Resume assessment button — shown in chat header when assessment is active */
+    .btn-resume-assessment {
+      background: #e8f0fe;
+      color: var(--brand);
+      border: 1px solid var(--brand);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      display: none;
+      align-items: center;
+      gap: 5px;
+    }
+    .btn-resume-assessment.visible { display: flex; }
+    .btn-resume-assessment:hover { background: #d0e2ff; }
+
+    @media (max-width: 540px) {
+      .assessment-scores-col { display: none; }
+    }
   </style>
 </head>
 <body>
@@ -413,8 +653,11 @@
   <!-- ── Chat view ── -->
   <div id="chatView" class="hidden">
     <div class="chat-header-bar">
-      <span style="color: var(--muted); font-size: 12px;">IAM Architecture & Identity Consulting</span>
-      <button id="scheduleBtn" class="btn-lead" onclick="openMeetingModal()" disabled>📅 Schedule a Meeting</button>
+      <span style="color: var(--muted); font-size: 12px;">IAM Architecture &amp; Identity Consulting</span>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button id="resumeAssessmentBtn" class="btn-resume-assessment" onclick="reopenAssessmentPanel()" title="Return to your CIAM assessment">📊 Resume Assessment</button>
+        <button id="scheduleBtn" class="btn-lead" onclick="openMeetingModal()" disabled>📅 Schedule a Meeting</button>
+      </div>
     </div>
     <div id="chatBox"></div>
     <div id="inlineScheduler" class="inline-scheduler">
@@ -424,6 +667,60 @@
       </div>
       <div id="inlineSchedulerEmbed"></div>
     </div>
+
+    <!-- ── CMM Assessment Panel ── -->
+    <div id="assessmentPanel" class="assessment-panel">
+      <div class="assessment-header">
+        <div class="assessment-header-left">
+          <h3>CIAM Maturity Assessment</h3>
+          <span class="assessment-badge">Preview</span>
+        </div>
+        <button class="btn-assessment-close" onclick="closeAssessmentPanel()" title="Minimise (your progress is saved)">⌄</button>
+      </div>
+
+      <div class="assessment-body">
+        <!-- Chat transcript column -->
+        <div class="assessment-chat-col">
+          <!-- Loading state -->
+          <div id="assessmentLoading">
+            <span>⏳</span> Starting your assessment…
+          </div>
+
+          <!-- Active / complete state -->
+          <div id="assessmentChat" class="hidden">
+            <div id="assessmentChatBox"></div>
+            <div id="assessmentTyping" class="hidden">Scoring your answer…</div>
+
+            <!-- Completion banner -->
+            <div id="assessmentComplete" class="hidden">
+              <strong>✅ Assessment complete</strong><br>
+              Your preview report is above. A detailed per-capability analysis and PDF<br>
+              requires a DVLY CMM subscription — <a href="mailto:hello@dvlysolutions.com" style="color:var(--brand)">contact us</a> to unlock it.
+            </div>
+          </div>
+
+          <!-- Input row -->
+          <div id="assessmentInputWrap" class="hidden">
+            <input
+              id="assessmentInput"
+              type="text"
+              placeholder="Type your answer…"
+              autocomplete="off"
+            />
+            <button class="btn-assessment-send" onclick="sendAssessmentMessage()">Send</button>
+          </div>
+        </div>
+
+        <!-- Domain score sidebar -->
+        <div class="assessment-scores-col">
+          <h4>Domain Scores</h4>
+          <div id="assessmentDomainScores">
+            <p class="no-scores">Scores will appear as you complete each domain.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="input-bar" id="chatInputBar">
       <input
         id="messageInput"
