@@ -11,7 +11,10 @@
         const AUTH0_CONFIG = {
             domain: 'passkey-phone.demo-connect.us',
             clientId: 'bm1VqfVAZZnhEwyh2Ees7T9NOz1XO6tk',
-            realm: 'phoneIdentifier'
+            realm: 'phoneIdentifier',
+            // Test-tenant workaround so id_tokens carry org_id for the reports API.
+            // Requires "Allow Organizations" enabled on this client in the Auth0 dashboard.
+            organization: 'org_HExV17kkk6jnMWBC'
         };
         window.AUTH0_CONFIG = AUTH0_CONFIG;
         console.log('AUTH0_CONFIG loaded:', AUTH0_CONFIG);
@@ -56,20 +59,6 @@
     <button id="btnEnrollPush" onclick="startPushEnrollment()" style="background: #28a745;" class="hidden">Enroll Push MFA</button>
     <button id="btnAddBeneficiary" onclick="manualAddBeneficiary()" class="hidden">Add Beneficiary (CIBA)</button>
 
-    <!-- SMS verification modal (signup) -->
-    <div id="smsModalBackdrop" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.4); z-index:1000; align-items:center; justify-content:center;">
-        <div style="background:white; padding:24px; border-radius:8px; max-width:400px; width:90%;">
-            <h3 style="margin-top:0;">Verify your phone</h3>
-            <p id="smsModalMsg" style="margin:6px 0;">We sent a 6-digit code by SMS to your number. Enter it below.</p>
-            <input type="text" id="smsCodeInput" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" style="width:100%; box-sizing:border-box; padding:10px; font-size:18px; letter-spacing:4px; text-align:center;">
-            <p id="smsModalError" class="error" style="margin:6px 0; min-height:18px;"></p>
-            <div style="display:flex; gap:6px; margin-top:8px;">
-                <button id="smsVerifyBtn" onclick="submitSmsCode()">Verify and continue</button>
-                <button onclick="cancelSms()" style="background:#6c757d;">Cancel</button>
-            </div>
-        </div>
-    </div>
-
     <!-- CIBA transaction approval panel -->
     <div id="cibaPanel" style="display:none; margin-top:16px; padding:16px; border:1px solid #007bff; border-radius:8px; background:#eef4ff;">
         <h3 style="margin:0 0 8px 0;">Transaction approval pending</h3>
@@ -92,6 +81,7 @@
     </div>
 
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 
     <script>
         console.log('Loading app functions...');
@@ -106,6 +96,7 @@
         const AUTH0_DOMAIN = window.AUTH0_CONFIG.domain;
         const CLIENT_ID = window.AUTH0_CONFIG.clientId;
         const PASSKEY_REALM = window.AUTH0_CONFIG.realm;
+        const PASSKEY_ORGANIZATION = window.AUTH0_CONFIG.organization;
 
         function decodeJwt(token) {
             try {
@@ -198,8 +189,6 @@
             return compact.startsWith('+') ? compact : '+' + compact;
         }
 
-        let pendingSignupPhone = null;
-
         window.signup = async function() {
             try {
                 clearError();
@@ -208,81 +197,13 @@
                 const phone = readPhoneInput();
                 if (!phone) return;
 
-                // Step 1: send SMS to verify phone ownership
-                document.getElementById('smsModalError').textContent = '';
-                document.getElementById('smsCodeInput').value = '';
-                document.getElementById('smsModalMsg').textContent = `Sending a code to ${phone}…`;
-                document.getElementById('smsModalBackdrop').style.display = 'flex';
-                document.getElementById('smsVerifyBtn').disabled = true;
-
-                const startRes = await fetch('/api/sms', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: 'start', phone_number: phone })
-                });
-                const startData = await startRes.json();
-                if (!startRes.ok) {
-                    document.getElementById('smsModalError').textContent =
-                        'Could not send SMS: ' + (startData.error || startRes.statusText) + ' ' + (startData.detail ? JSON.stringify(startData.detail) : '');
-                    return;
-                }
-                document.getElementById('smsModalMsg').textContent = `We sent a code by SMS to ${phone}. Enter it below.`;
-                document.getElementById('smsVerifyBtn').disabled = false;
-                document.getElementById('smsCodeInput').focus();
-                pendingSignupPhone = phone;
-            } catch (error) {
-                showError('Signup failed: ' + error.message);
-            }
-        };
-
-        window.cancelSms = function() {
-            document.getElementById('smsModalBackdrop').style.display = 'none';
-            pendingSignupPhone = null;
-        };
-
-        window.submitSmsCode = async function() {
-            const otp = (document.getElementById('smsCodeInput').value || '').trim();
-            const errEl = document.getElementById('smsModalError');
-            const btn = document.getElementById('smsVerifyBtn');
-            errEl.textContent = '';
-            if (!/^\d{4,8}$/.test(otp)) {
-                errEl.textContent = 'Enter the numeric code from the SMS.';
-                return;
-            }
-            if (!pendingSignupPhone) {
-                errEl.textContent = 'Session expired — close this and start signup again.';
-                return;
-            }
-            btn.disabled = true;
-            try {
-                const verifyRes = await fetch('/api/sms', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: 'verify', phone_number: pendingSignupPhone, otp })
-                });
-                const verifyData = await verifyRes.json();
-                if (!verifyRes.ok) {
-                    errEl.textContent = 'Code rejected: ' + (verifyData.detail?.error_description || verifyData.error || verifyRes.statusText);
-                    btn.disabled = false;
-                    return;
-                }
-                document.getElementById('smsModalBackdrop').style.display = 'none';
-                await continueSignupAfterSms(pendingSignupPhone, verifyData.proof);
-                pendingSignupPhone = null;
-            } catch (e) {
-                errEl.textContent = 'Verify error: ' + e.message;
-                btn.disabled = false;
-            }
-        };
-
-        async function continueSignupAfterSms(phone, smsProof) {
-            try {
                 const challengeResponse = await fetch('/api/passkey-signup-challenge', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                         client_id: CLIENT_ID,
                         realm: PASSKEY_REALM,
+                        ...(PASSKEY_ORGANIZATION ? { organization: PASSKEY_ORGANIZATION } : {}),
                         user_profile: { phone_number: phone }
                     })
                 });
@@ -351,7 +272,8 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                         client_id: CLIENT_ID,
-                        realm: PASSKEY_REALM
+                        realm: PASSKEY_REALM,
+                        ...(PASSKEY_ORGANIZATION ? { organization: PASSKEY_ORGANIZATION } : {})
                     })
                 });
                 
@@ -437,9 +359,11 @@
                     const raw = data.response || '';
                     const enrollSignal = /\[\[ENROLL_PUSH\]\]/.test(raw);
                     const benefMatch = raw.match(/\[\[ADD_BENEFICIARY:(\{[^\]]+\})\]\]/);
+                    const chartMatch = raw.match(/\[\[CHART:(\{.*\})\]\]/s);
                     let visible = raw
                         .replace(/\s*\[\[ENROLL_PUSH\]\]\s*$/m, '')
                         .replace(/\s*\[\[ADD_BENEFICIARY:\{[^\]]+\}\]\]\s*$/m, '')
+                        .replace(/\s*\[\[CHART:\{.*\}\]\]\s*$/s, '')
                         .trim();
                     if (visible) addMessageToChat(visible, 'bot');
                     conversationHistory.push({ role: 'user', content: message });
@@ -453,6 +377,14 @@
                             startCibaApproval(beneficiary);
                         } catch (e) {
                             addMessageToChat('Could not parse beneficiary payload from reply.', 'bot');
+                        }
+                    }
+                    if (chartMatch) {
+                        try {
+                            const spec = JSON.parse(chartMatch[1]);
+                            renderChart(spec);
+                        } catch (e) {
+                            addMessageToChat('Could not parse chart payload from reply.', 'bot');
                         }
                     }
                 } else {
@@ -471,6 +403,55 @@
             messageDiv.textContent = message;
             chatBox.appendChild(messageDiv);
             chatBox.scrollTop = chatBox.scrollHeight;
+        }
+
+        function renderChart(spec) {
+            const chatBox = document.getElementById('chatBox');
+            const wrapper = document.createElement('div');
+            wrapper.className = 'message bot';
+            wrapper.style.maxWidth = '100%';
+
+            if (spec && spec.title) {
+                const titleEl = document.createElement('div');
+                titleEl.style.fontWeight = 'bold';
+                titleEl.style.marginBottom = '6px';
+                titleEl.textContent = spec.title;
+                wrapper.appendChild(titleEl);
+            }
+
+            const canvas = document.createElement('canvas');
+            canvas.style.maxHeight = '300px';
+            wrapper.appendChild(canvas);
+            chatBox.appendChild(wrapper);
+            chatBox.scrollTop = chatBox.scrollHeight;
+
+            if (!window.Chart) {
+                wrapper.appendChild(Object.assign(document.createElement('p'), { textContent: 'Chart library failed to load.' }));
+                return;
+            }
+
+            const points = Array.isArray(spec.data) ? spec.data : [];
+            const xKey = spec.xKey || 'label';
+            const yKey = spec.yKey || 'value';
+
+            new window.Chart(canvas, {
+                type: spec.type === 'line' ? 'line' : 'bar',
+                data: {
+                    labels: points.map(p => p[xKey]),
+                    datasets: [{
+                        label: spec.title || yKey,
+                        data: points.map(p => p[yKey]),
+                        backgroundColor: 'rgba(0, 123, 255, 0.5)',
+                        borderColor: 'rgba(0, 123, 255, 1)',
+                        borderWidth: 1
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    plugins: { legend: { display: false } },
+                    scales: { y: { beginAtZero: true } }
+                }
+            });
         }
         
         function updateAuthUi() {
