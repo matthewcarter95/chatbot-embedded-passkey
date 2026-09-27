@@ -303,6 +303,9 @@ Summarise the above figures in plain language. For logins data, report the dates
     ? history
         .filter(m => m && typeof m.content === 'string' && (m.role === 'user' || m.role === 'assistant'))
         .filter(m => !(m.role === 'assistant' && NO_TENANT_PATTERN.test(m.content)))
+        // Strip any [[CHART:{...}]] tokens from history — the model must never see
+        // or imitate them; only the server appends the deterministic token.
+        .map(m => ({ ...m, content: m.content.replace(/\[\[CHART:\{.*?\}\]\]/gs, '').trim() }))
         .slice(-20)
         .map(m => ({ role: m.role, content: [{ text: m.content }] }))
     : [];
@@ -341,6 +344,10 @@ Summarise the above figures in plain language. For logins data, report the dates
     );
 
     let finalReply = reply;
+    // The model must never influence the chart token. Strip anything that looks
+    // like a chart token out of the LLM output (it sometimes echoes one from an
+    // older turn); only chartToken (built deterministically server-side) survives.
+    finalReply = finalReply.replace(/\[\[CHART:\{.*?\}\]\]/gs, '').trim();
     if (hasExplicitSchedulingIntent) {
       // User explicitly asked to meet — the widget must render. Don't rely on the
       // model reliably emitting the marker; inject it if it's missing so the inline
