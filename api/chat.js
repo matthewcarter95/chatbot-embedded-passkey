@@ -6,7 +6,7 @@ const CLIENT_ID = process.env.AUTH0_SPA_CLIENT_ID;
 const JWKS = createRemoteJWKSet(new URL(`https://${AUTH0_DOMAIN}/.well-known/jwks.json`));
 
 const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
-const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
 
 const REPORTS_API_BASE = 'https://904lsouika.execute-api.us-east-1.amazonaws.com';
 const REPORT_PATHS = {
