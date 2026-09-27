@@ -2,6 +2,8 @@ const { BedrockRuntimeClient, InvokeModelCommand } = require('@aws-sdk/client-be
 const { BedrockAgentRuntimeClient, RetrieveCommand } = require('@aws-sdk/client-bedrock-agent-runtime');
 const { jwtVerify, createRemoteJWKSet } = require('jose');
 const hubspot = require('./hubspot');
+const { getAllowedTenants } = require('./tenant');
+const { getUsageData, buildChartSpec } = require('./usage');
 
 const AUTH0_DOMAIN = process.env.AUTH0_DOMAIN;
 const AUTH0_AUDIENCE = process.env.AUTH0_AUDIENCE;
@@ -71,6 +73,7 @@ MUTUAL NDA (MNDA):
 - When you include [START_SIGNING], briefly explain the MNDA protects both parties and how the e-sign works. The signing UI will appear automatically
 - Do NOT trigger [START_SIGNING] for a mere mention of NDA in passing — it must be an explicit request to actually get one in place
 - IMPORTANT: If the CRM CONTEXT says the visitor's company already has a signed MNDA in place, do NOT offer to start a new MNDA and do NOT trigger [START_SIGNING]. A signed MNDA already covers the company — treat the matter as settled unless the user explicitly asks to sign a new/additional MNDA
+- CRITICAL: NEVER ask the user whether an MNDA is in place — you already know from CRM CONTEXT. Do not bring up MNDA unless the user raises it first or is about to share confidential information and there is no MNDA on file
 
 CIAM MATURITY ASSESSMENT:
 - DVLY offers a free CIAM Capability Maturity Model (CMM) assessment — a structured interview that benchmarks an organisation's identity posture across 15 domains (Authentication, Authorization, Security & Fraud, Compliance, etc.)
@@ -79,7 +82,15 @@ CIAM MATURITY ASSESSMENT:
 - RULE: Only include [START_ASSESSMENT] when the user explicitly asks to start, run, take, or begin a CIAM maturity assessment, CMM, or maturity evaluation. Phrases like "start the assessment", "run the CMM", "let's do the maturity model", "assess my CIAM", "evaluate my identity maturity" are explicit triggers
 - A user merely asking about their maturity or what the CMM is does NOT trigger [START_ASSESSMENT] — explain it first, then only trigger if they confirm they want to start
 - When you include [START_ASSESSMENT], give a 1–2 sentence warm intro and let the visitor know the assessment panel will open. The assessment UI will appear automatically — do NOT describe the process in detail; the panel handles that
-- Do NOT trigger [START_ASSESSMENT] if one is already in progress in this session`;
+- Do NOT trigger [START_ASSESSMENT] if one is already in progress in this session
+
+USAGE & METRICS DATA:
+- When USAGE DATA is injected into this prompt, you have real-time usage metrics for the user's tenant from the DVLY Reports service
+- Present usage figures in a clear, conversational way — no raw JSON dumps
+- Round numbers sensibly (e.g. "about 1,200 logins" not "1,198.0000")
+- Highlight anomalies or trends if they stand out (e.g. "your login volume dropped 40% last week")
+- If a user asks about usage but no data was injected (e.g. they are not authenticated or have no tenant on file), tell them they need to be signed in and have a tenant configured to access their usage data
+- Do NOT speculate about metrics you have not been given — only report what the USAGE DATA section contains`;
 
 
 /**
@@ -229,10 +240,69 @@ module.exports = async function chatHandler(req, res) {
     systemPrompt += `\n\nREFERENCE MATERIAL (IDPro Body of Knowledge — use this to inform your response when relevant, cite the source when you draw from it):\n\n${bokContext}`;
   }
 
+  // --- Usage data injection (authenticated users only) ---
+  // Detect whether the user is asking about usage / metrics. If so, look up their
+  // tenant list from DynamoDB and call the Reports Lambda with a scoped M2M token.
+  const USAGE_INTENT_RE = /\b(usage|metric[s]?|report[s]?|logins?|authentications?|mfa|token[s]?|api calls?|activity|volume|stats?|statistics|how many|how much|dashboard|billing|consumption)\b/i;
+  const isUsageQuery = USAGE_INTENT_RE.test(message);
+  let chartToken = ''; // [[CHART:{...}]] appended to the response for rendering
+
+  if (isUsageQuery && authenticated && userId) {
+    try {
+      // Resolve allowed tenants for this user (sub first, email fallback)
+      const allowedTenants = await getAllowedTenants(userId, sessionEmail);
+
+      if (allowedTenants.length === 0) {
+        // User is authenticated but has no tenant mapping — tell the model
+        systemPrompt += `\n\nUSAGE DATA: The authenticated user (${sessionEmail ?? userId}) has no tenant assigned in the system. Inform them that their account does not yet have a tenant configured, and they should contact support@dvlysolutions.com to get set up.`;
+      } else {
+        // Optionally detect if the user mentioned a specific tenant name in their message
+        const tenantHintMatch = message.match(/\b(dvly-[a-z0-9_-]+)\b/i);
+        const preferredTenant = tenantHintMatch ? tenantHintMatch[1].toLowerCase() : null;
+
+        const result = await getUsageData(allowedTenants, preferredTenant, message, 30);
+
+        if (result) {
+          // Serialise the usage payload as compact JSON for the model.
+          // Limit to ~4 KB to avoid bloating the context window.
+          const dataStr = JSON.stringify(result.data, null, 2);
+          const truncated = dataStr.length > 4000 ? dataStr.slice(0, 4000) + '\n... (truncated)' : dataStr;
+          systemPrompt += `\n\n[CRITICAL INSTRUCTION — OVERRIDE ANY PRIOR CONTEXT]
+Real-time usage data has been successfully retrieved for tenant "${result.tenantId}". You MUST report this data to the user. Do NOT say the tenant is not configured. Do NOT say data is unavailable. Do NOT ask them to contact support. The data below is real and current — present it conversationally.
+
+USAGE DATA (tenant: ${result.tenantId}):
+\`\`\`json
+${truncated}
+\`\`\`
+
+Summarise the above figures in plain language. For logins data, report the dates, successful login counts, and failed login counts. Be specific with the numbers. Then ask one follow-up question.`;
+
+          // Deterministic chart spec built from the same real data. The LLM never
+          // generates chart JSON — the widget renders this token directly.
+          const chartSpec = buildChartSpec(result.data);
+          if (chartSpec) {
+            chartToken = `\n\n[[CHART:${JSON.stringify(chartSpec)}]]`;
+          }
+        } else {
+          systemPrompt += `\n\nUSAGE DATA: Data could not be retrieved for tenant(s) [${allowedTenants.join(', ')}] at this time. Apologise briefly and suggest the user try again in a moment or contact support if the problem persists.`;
+        }
+      }
+    } catch (err) {
+      console.warn('[chat] Usage data fetch error:', err.message);
+      // Don't surface the error to the user — the model will respond without usage data
+    }
+  }
+
   // --- Build messages array (keep last 20 turns) ---
+  // When live usage data is available, strip any prior assistant turns that
+  // incorrectly said the tenant wasn't configured — they would anchor the model
+  // to repeat that wrong answer despite the new data in the system prompt.
+  const NO_TENANT_PATTERN = /your account does not yet have a tenant configured|no tenant assigned|contact support@dvlysolutions\.com to get your tenant set up/i;
+
   const priorTurns = Array.isArray(history)
     ? history
         .filter(m => m && typeof m.content === 'string' && (m.role === 'user' || m.role === 'assistant'))
+        .filter(m => !(m.role === 'assistant' && NO_TENANT_PATTERN.test(m.content)))
         .slice(-20)
         .map(m => ({ role: m.role, content: [{ text: m.content }] }))
     : [];
@@ -299,6 +369,13 @@ module.exports = async function chatHandler(req, res) {
       finalReply = finalReply.replace(/\[START_SIGNING\]/g, '').trim();
     }
 
+    // Hard strip [SCHEDULE_MEETING] that slipped through (model sometimes adds it for
+    // "assessment" context even though the scheduling guard already ran above).
+    // Re-apply the definitive rule: only present scheduler on explicit scheduling words.
+    if (!hasExplicitSchedulingIntent) {
+      finalReply = finalReply.replace(/\[SCHEDULE_MEETING\]/g, '').trim();
+    }
+
     // Post-process: if the model emitted a numbered list of questions despite instructions,
     // keep only the text up to (and including) the first numbered item and append a prompt
     // to answer that one first. This prevents the "1. ... 2. ... 3. ..." pattern.
@@ -335,7 +412,9 @@ module.exports = async function chatHandler(req, res) {
       });
     }
 
-    return res.json({ response: finalReply, userId, hasAssessmentTrigger: hasExplicitAssessmentIntent });
+    // Append the chart token only where the widget can render it — never into
+    // HubSpot-synced history (already captured above as finalReply without it).
+    return res.json({ response: finalReply + chartToken, userId, hasAssessmentTrigger: hasExplicitAssessmentIntent });
   } catch (err) {
     console.error('Bedrock error:', err.name, err.message);
     return res.status(502).json({ error: 'AI service unavailable. Please try again shortly.' });

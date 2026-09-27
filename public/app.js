@@ -1,8 +1,7 @@
 'use strict';
 
 const API_BASE = 'https://talk-api.dvlysolutions.com';
-#const ASSESSMENT_API_BASE = 'https://cmm-api.dvlysolutions.com'; // SAM-deployed endpoint
-const ASSESSMENT_API_BASE = 'https://sdfkj9nd4e.execute-api.us-east-1.amazonaws.com/prod/api/assessment';
+const ASSESSMENT_API_BASE = 'https://sdfkj9nd4e.execute-api.us-east-1.amazonaws.com/prod';
 const AUTH0_DOMAIN = window.AUTH0_CONFIG?.domain;
 const CLIENT_ID = window.AUTH0_CONFIG?.clientId;
 
@@ -193,6 +192,15 @@ window.sendMessage = async function sendMessage() {
 
     let reply = data.response;
 
+    // Check for usage chart token [[CHART:{...}]] and extract it for rendering
+    const chartMatch = reply.match(/\[\[CHART:(\{.*?\})\]\](?:\s*$|\s*\n)/s) || reply.match(/\[\[CHART:(\{.*?\})\]\]/s);
+    let chartSpec = null;
+    if (chartMatch) {
+      try { chartSpec = JSON.parse(chartMatch[1]); }
+      catch (e) { console.warn('Bad CHART token', e); }
+      reply = reply.replace(/\[\[CHART:\{.*?\}\]\]/gs, '').trim();
+    }
+
     // Check for meeting scheduling trigger
     const hasMeetingTrigger = reply.includes('[SCHEDULE_MEETING]');
     reply = reply.replace(/\[SCHEDULE_MEETING\]/g, '').trim();
@@ -208,6 +216,7 @@ window.sendMessage = async function sendMessage() {
 
     conversationHistory.push({ role: 'assistant', content: reply });
     appendMessage(reply, 'assistant');
+    if (chartSpec) renderChart(chartSpec);
 
     // Auto-open inline meeting scheduler when AI detects scheduling intent
     if (hasMeetingTrigger) {
@@ -264,6 +273,66 @@ function appendMessage(text, role) {
   div.className = `message ${role}`;
   div.textContent = text;
   box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+}
+
+// Render a Chart.js chart from a [[CHART:{...}]] spec into the chat feed.
+// Spec: { type: 'bar'|'line', title, labels: [...], datasets: [{label, data, color}] }
+function renderChart(spec) {
+  if (!window.Chart || !spec || !Array.isArray(spec.labels) || !Array.isArray(spec.datasets)) {
+    return;
+  }
+  const box = document.getElementById('chatBox');
+  const wrap = document.createElement('div');
+  wrap.className = 'message assistant chart-message';
+
+  if (spec.title) {
+    const title = document.createElement('div');
+    title.className = 'chart-title';
+    title.textContent = spec.title;
+    wrap.appendChild(title);
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.style.maxHeight = '260px';
+  wrap.appendChild(canvas);
+  box.appendChild(wrap);
+
+  try {
+    // Per-dataset color: string for 1 dataset, array for multi-color series (event-types)
+    const datasets = spec.datasets.map((ds, i) => {
+      const color = Array.isArray(ds.color) ? ds.color[i] : ds.color;
+      const bg = color || 'rgba(11, 83, 148, 0.55)';
+      const border = color || 'rgba(11, 83, 148, 1)';
+      if (spec.type === 'line' || ds.filled === false || Array.isArray(ds.color)) {
+        return {
+          label: ds.label,
+          data: ds.data,
+          backgroundColor: Array.isArray(ds.color) ? ds.color.map(c => c + 'CC') : bg,
+          borderColor: Array.isArray(ds.color) ? ds.color : border,
+          borderWidth: 1,
+        };
+      }
+      return { label: ds.label, data: ds.data, backgroundColor: bg, borderColor: border, borderWidth: 1 };
+    });
+
+    new window.Chart(canvas.getContext('2d'), {
+      type: spec.type === 'line' ? 'line' : 'bar',
+      data: { labels: spec.labels, datasets },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { position: 'bottom' } },
+        scales: {
+          y: { beginAtZero: true },
+          x: { ticks: { maxRotation: 45, autoSkip: true, maxTicksLimit: 15 } },
+        },
+      },
+    });
+  } catch (err) {
+    console.warn('Chart render failed', err);
+    wrap.remove();
+  }
   box.scrollTop = box.scrollHeight;
 }
 
@@ -577,6 +646,11 @@ function renderDomainScores(domainScores) {
  */
 function renderMarkdownLite(text) {
   if (!text) return '';
+  const links = [];
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (m, label, url) => {
+    links.push({ label, url });
+    return `@@LINK${links.length - 1}@@`;
+  });
   return text
     // Escape HTML first
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -592,6 +666,11 @@ function renderMarkdownLite(text) {
     .replace(/\n\n/g, '</p><p>')
     // Single newlines → <br>
     .replace(/\n/g, '<br>')
+    // Restore markdown links as clickable anchors
+    .replace(/@@LINK(\d+)@@/g, (m, i) => {
+      const l = links[+i];
+      return l ? `<a href="${l.url}" target="_blank" rel="noopener">${l.label}</a>` : m;
+    })
     // Wrap in paragraph
     .replace(/^/, '<p>').replace(/$/, '</p>');
 }

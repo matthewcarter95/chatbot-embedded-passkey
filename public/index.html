@@ -192,6 +192,19 @@
       border-bottom-left-radius: 3px;
     }
     .message.assistant.error { color: #da1e28; }
+    .message.chart-message {
+      max-width: 95%;
+      width: 100%;
+      padding: 12px;
+    }
+    .message.chart-message .chart-title {
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+    .message.chart-message canvas {
+      width: 100% !important;
+      min-height: 180px;
+    }
 
     /* ── Input bar ───────────────────────────────── */
     .input-bar {
@@ -747,8 +760,9 @@
 
 </main>
 
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 <script src="/config.js"></script>
-<script src="/app.js?v=7"></script>
+<script src="/app.js?v=8"></script>
 <script>
   // Show logout button when signed in
   const _origShowChat = window._showChatViewHook;
