@@ -295,6 +295,8 @@ function renderChart(spec) {
 
   const canvas = document.createElement('canvas');
   canvas.style.maxHeight = '260px';
+  canvas.style.height = '220px';
+  canvas.style.width = '100%';
   wrap.appendChild(canvas);
   box.appendChild(wrap);
 

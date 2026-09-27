@@ -243,7 +243,7 @@ module.exports = async function chatHandler(req, res) {
   // --- Usage data injection (authenticated users only) ---
   // Detect whether the user is asking about usage / metrics. If so, look up their
   // tenant list from DynamoDB and call the Reports Lambda with a scoped M2M token.
-  const USAGE_INTENT_RE = /\b(usage|metric[s]?|report[s]?|logins?|authentications?|mfa|token[s]?|api calls?|activity|volume|stats?|statistics|how many|how much|dashboard|billing|consumption)\b/i;
+  const USAGE_INTENT_RE = /\b(usage|metrics?|reports?|dashboard|billing|consumption|logins?|signups?|sign-?ups?|registrations?|authentications?|active\s?users?|dau|mau|distinct\s?users?|unique\s?users?|new\s?users?|api\s?calls?|activity|volume|event\s?types?|stats?|statistics|how\s?many|how\s?much|breakdown|overview|summary)\b/i;
   const isUsageQuery = USAGE_INTENT_RE.test(message);
   let chartToken = ''; // [[CHART:{...}]] appended to the response for rendering
 
