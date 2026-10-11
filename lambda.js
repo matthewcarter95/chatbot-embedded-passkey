@@ -28,7 +28,7 @@ function getCorsHeaders(requestOrigin) {
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-Auth-Token',
-    'Access-Control-Max-Age': '86400',
+    'Access-Control-Max-Age': '600',
     'Vary': 'Origin'
   };
 }
@@ -45,6 +45,8 @@ const routes = {
   'POST /api/lead':                     () => require('./api/lead'),
   'POST /api/meeting-summary':          () => require('./api/meeting-summary'),
   'POST /api/mnda':                     () => require('./api/docuseal'),
+  'POST /api/provision-tenant':         () => require('./api/provision-tenant'),
+  'POST /api/tenant-status':            () => require('./api/tenant-status'),
 };
 
 function respond(statusCode, body, extraHeaders = {}, requestOrigin = '') {
@@ -66,7 +68,7 @@ exports.handler = async (event) => {
   const requestOrigin = headers['origin'] || '';
 
   // Preflight
-  if (method === 'OPTIONS') return respond(204, '', {}, requestOrigin);
+  if (method === 'OPTIONS') return respond(204, '', { 'Cache-Control': 'no-store' }, requestOrigin);
 
   // Health check
   if (method === 'GET' && path === '/health') return respond(200, { ok: true }, {}, requestOrigin);

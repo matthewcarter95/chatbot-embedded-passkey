@@ -90,7 +90,14 @@ USAGE & METRICS DATA:
 - Round numbers sensibly (e.g. "about 1,200 logins" not "1,198.0000")
 - Highlight anomalies or trends if they stand out (e.g. "your login volume dropped 40% last week")
 - If a user asks about usage but no data was injected (e.g. they are not authenticated or have no tenant on file), tell them they need to be signed in and have a tenant configured to access their usage data
-- Do NOT speculate about metrics you have not been given — only report what the USAGE DATA section contains`;
+- Do NOT speculate about metrics you have not been given — only report what the USAGE DATA section contains
+
+TENANT PROVISIONING:
+- DVLY can create a full managed Auth0 tenant for a signed-in user — provisioned and automatically configured with a login prompt, passkey + password connection, Persona verification actions, an EventBridge log stream, and a hosted MCP server exposing the tenant's Auth0 Management API as tools.
+- Only include the marker [PROVISION_TENANT] when the visitor explicitly asks to create/provision/set up their own tenant, sandbox, trial, instance, or a "tenant" — a real request to actually create one.
+- RULE: Only include [PROVISION_TENANT] for an AUTHENTICATED visitor. If an anonymous visitor asks to create a tenant, tell them to sign in first (passkey button) and DO NOT include the marker.
+- When you trigger it, give a 1–2 sentence warm intro — the provisioning UI drives the actual work; do NOT walk through the steps yourself.
+- Do NOT include [PROVISION_TENANT] for vague mentions or questions about what a tenant is, pricing, or how it works — just answer and offer to set it up.`;
 
 
 /**
@@ -343,6 +350,12 @@ Summarise the above figures in plain language. For logins data, report the dates
       )
     );
 
+    // Provision intent: an explicit request to create/provision a managed tenant.
+    const hasProvisionIntent = (
+      /\b(create|provision|spin ?up|set ?up|stand ?up|launch|open|make (?:me|us)|give me|get me|start)\b/.test(userMessage) &&
+      /\b(tenant|sandbox|trial|instance|environment|auth0 tenant|ciam tenant)\b/.test(userMessage)
+    );
+
     let finalReply = reply;
     // The model must never influence the chart token. Strip anything that looks
     // like a chart token out of the LLM output (it sometimes echoes one from an
@@ -374,6 +387,20 @@ Summarise the above figures in plain language. For logins data, report the dates
     // the "no new MNDA when one is in place" rule deterministic, not just prompt-reliant.
     if (companyHasMnda && !hasExplicitNewMndaIntent) {
       finalReply = finalReply.replace(/\[START_SIGNING\]/g, '').trim();
+    }
+
+    // Tenant provisioning marker guard: only allow [PROVISION_TENANT] for an explicit,
+    // authenticated request. Unauthenticated visitors get a sign-in prompt instead;
+    // stray model-generated markers are stripped when there is no explicit intent.
+    const provisionMarkerPresent = finalReply.includes('[PROVISION_TENANT]');
+    if (hasProvisionIntent || provisionMarkerPresent) {
+      if (!authenticated) {
+        finalReply = `I'd be happy to set you up with a managed Auth0 tenant. To do that, please sign in first using the passkey button — it takes about 10 seconds. After signing in, just ask me to create your tenant and I'll provision and configure it (login prompt, passkey connection, Persona actions, log stream, and a hosted MCP server) for you.`;
+      } else {
+        finalReply = `Great — I'll create your managed Auth0 tenant now. Provisioning and configuration usually takes about a minute, and I'll show your tenant details and MCP endpoint right here when it's ready.\n\n[PROVISION_TENANT]`;
+      }
+    } else {
+      finalReply = finalReply.replace(/\[PROVISION_TENANT\]/g, '').trim();
     }
 
     // Hard strip [SCHEDULE_MEETING] that slipped through (model sometimes adds it for
