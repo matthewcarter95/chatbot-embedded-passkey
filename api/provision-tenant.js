@@ -73,18 +73,22 @@ async function getM2MToken() {
 }
 
 function sanitizeTenantName(input) {
+  // Auth0 tenant_name constraints: max 63 chars, must match
+  // ^[a-z0-9][-a-z0-9]{1,62}[a-z0-9]$ (no leading/trailing dash).
   const slug = String(input || '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 24);
+    .replace(/^-+/, '')
+    .slice(0, 63)
+    .replace(/-+$/, '');
   return slug;
 }
 
 function defaultTenantName(userEmail) {
   const base = sanitizeTenantName((userEmail || 'user').split('@')[0]) || 'user';
   const suffix = `${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 5)}`;
-  return `${base}-${suffix}`;
+  const trimmedBase = base.slice(0, 63 - suffix.length - 1).replace(/-+$/, '') || 'user';
+  return `${trimmedBase}-${suffix}`;
 }
 
 async function requestProvision(token, tenantName, sub, email) {

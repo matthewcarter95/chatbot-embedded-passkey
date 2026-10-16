@@ -4,6 +4,7 @@ const { jwtVerify, createRemoteJWKSet } = require('jose');
 const hubspot = require('./hubspot');
 const { getAllowedTenants } = require('./tenant');
 const { getUsageData, buildChartSpec } = require('./usage');
+const mcp = require('./mcp');
 
 const AUTH0_DOMAIN = process.env.AUTH0_DOMAIN;
 const AUTH0_AUDIENCE = process.env.AUTH0_AUDIENCE;
@@ -54,7 +55,7 @@ YOUR APPROACH:
 
 MEETING SCHEDULING:
 - The scheduling widget is built into this chat — NEVER tell visitors to go to another website or email to book
-- RULE: Only include [SCHEDULE_MEETING] if the user's message contains scheduling intent words: "schedule", "book", "set up a call", "demo", "meeting", "let's talk", "get on a call"
+- RULE: Only include [SCHEDULE_MEETING] if the user explicitly asks to meet — e.g. "schedule", "book a call/meeting/demo", "set up a call", "let's talk", or "get on a call". A bare mention of "call", "meeting", or "demo" in another context (e.g. a tenant or feature named "demo") is NOT scheduling intent.
 - You do NOT need a minimum number of prior messages. If the user explicitly asks to meet — even right after signing the MNDA or in a short/fresh conversation — include [SCHEDULE_MEETING].
 - A user asking a technical question is NOT scheduling intent. A user sharing their situation is NOT scheduling intent. Only an explicit request to meet is scheduling intent.
 - When you DO trigger it, reference something specific from your conversation to show you understand their needs. Example: "Based on what you've shared about your Auth0 migration and compliance timeline, a 30-minute scoping call would help us map out an approach. Here are some times:"
@@ -97,21 +98,27 @@ TENANT PROVISIONING:
 - Only include the marker [PROVISION_TENANT] when the visitor explicitly asks to create/provision/set up their own tenant, sandbox, trial, instance, or a "tenant" — a real request to actually create one.
 - RULE: Only include [PROVISION_TENANT] for an AUTHENTICATED visitor. If an anonymous visitor asks to create a tenant, tell them to sign in first (passkey button) and DO NOT include the marker.
 - When you trigger it, give a 1–2 sentence warm intro — the provisioning UI drives the actual work; do NOT walk through the steps yourself.
-- Do NOT include [PROVISION_TENANT] for vague mentions or questions about what a tenant is, pricing, or how it works — just answer and offer to set it up.`;
+- Do NOT include [PROVISION_TENANT] for vague mentions or questions about what a tenant is, pricing, or how it works — just answer and offer to set it up.
+
+TENANT CONFIGURATION:
+- For a signed-in user who owns a managed tenant, you can apply REAL Auth0 configuration changes — create/update applications (including machine-to-machine), connections, resource servers/APIs, actions, rules, log streams, branding, prompts, and more — through the tenant's hosted MCP tools.
+- Never claim a change was made unless it actually was. Never invent client IDs, secrets, URLs, or results. The system routes configuration requests to the tools and reports back the real outcome.
+- If a required detail is missing before a change can be made (e.g. an application name or type), ask ONE focused clarifying question first, then apply the change once they answer.
+- If the visitor is not signed in or has no managed tenant yet, explain that they need a tenant first and offer to create one (see TENANT PROVISIONING).`;
 
 
 /**
  * Invoke Bedrock Nova Pro with conversation history.
  * Nova Pro uses the Converse-style messages format via InvokeModel.
  */
-async function invokeNovaPro(systemPrompt, messages) {
+async function invokeNovaPro(systemPrompt, messages, options = {}) {
   const body = JSON.stringify({
     messages,
     system: [{ text: systemPrompt }],
     inferenceConfig: {
-      maxTokens: 600,
-      temperature: 0.4,
-      topP: 0.9
+      maxTokens: options.maxTokens ?? 600,
+      temperature: options.temperature ?? 0.4,
+      topP: options.topP ?? 0.9
     }
   });
 
@@ -150,6 +157,149 @@ async function retrieveFromKB(query, maxResults = 5) {
     console.warn('KB retrieval failed:', err.message);
     return '';
   }
+}
+
+// --- Tenant configuration via MCP tools --------------------------------------
+// A request is treated as a tenant-config change when it pairs a mutation verb
+// with an Auth0 resource noun. Pure provisioning ("create a tenant") is handled
+// separately by the [PROVISION_TENANT] flow, so it is deliberately not matched
+// here (no resource noun).
+const TCONFIG_MUTATION_RE = /\b(add|create|make|register|set ?up|configure|update|change|modify|edit|enable|disable|delete|remove|rotate|regenerate|reset|generate|turn (?:on|off)|assign|grant|rename|attach|detach)\b/i;
+const TCONFIG_RESOURCE_RE = /\b(client|application|app\b|m2m|machine[- ]to[- ]machine|spa|native|connection|social|database|action|trigger|resource server|api\b|scope|grant|audience|rule|hook|log ?stream|branding|prompt|universal login|email template|organization|role|permission|password|passkey|secret|client[_ ]?id|credential)\b/i;
+
+function isTenantConfigIntent(message) {
+  return TCONFIG_MUTATION_RE.test(message) && TCONFIG_RESOURCE_RE.test(message);
+}
+
+/** Pull the first JSON object out of an LLM response. */
+function extractJsonObject(text) {
+  if (!text || typeof text !== 'string') return null;
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start === -1 || end === -1 || end < start) return null;
+  try { return JSON.parse(text.slice(start, end + 1)); } catch { return null; }
+}
+
+/**
+ * Handle a detected tenant-configuration request by planning + invoking a tool
+ * on the user's tenant MCP server. Returns the assistant reply string, or null
+ * to fall through to the normal chat path (e.g. the planner decides this isn't
+ * actually a config change).
+ */
+async function maybeHandleTenantConfig({ authenticated, userId, sessionEmail, allowedTenants, message, messages }) {
+  if (!authenticated || !userId) {
+    return "To change your tenant's configuration, please sign in first using the passkey button — then I can apply the change for you.";
+  }
+  if (!allowedTenants || allowedTenants.length === 0) {
+    return "You're signed in, but you don't have a managed tenant yet. Ask me to create one and I'll provision and configure it — after that I can apply configuration changes.";
+  }
+
+  // Pick the tenant. One → use it; several → use a name mentioned in the message
+  // or ask which one (a deterministic clarification, never a guess).
+  let tenantId = allowedTenants[0];
+  if (allowedTenants.length > 1) {
+    const lower = message.toLowerCase();
+    const named = allowedTenants.find((t) => lower.includes(t.toLowerCase()));
+    if (named) tenantId = named;
+    else return `You have more than one tenant (${allowedTenants.join(', ')}). Which one should I update?`;
+  }
+
+  const ctx = { sub: userId, email: sessionEmail };
+
+  let tools;
+  try {
+    tools = await mcp.listTools(tenantId, ctx);
+  } catch (err) {
+    console.warn('[chat] MCP tools/list failed:', err.message);
+    return `I couldn't reach your tenant's configuration service right now (${err.message}). Please try again in a moment.`;
+  }
+  if (!tools || tools.length === 0) {
+    return "Your tenant's configuration service returned no tools, so I can't apply changes right now.";
+  }
+
+  const catalog = tools.map((t) => ({
+    name: t.name,
+    description: (t.description || '').split('\n')[0].trim().slice(0, 180),
+    required: Array.isArray(t.inputSchema?.required) ? t.inputSchema.required : [],
+  }));
+
+  const plannerPrompt = `You are a configuration planner for a managed Auth0 tenant owned by the current user.
+Tenant id: ${tenantId}
+
+You may act ONLY through the MCP tools listed below. Never invent tool names or parameters.
+AVAILABLE TOOLS:
+${JSON.stringify(catalog, null, 2)}
+
+Given the conversation, decide the single next step. Reply with ONLY a compact JSON object — no prose, no markdown fences:
+- {"action":"call","tool":"<tool_name>","arguments":{...}}  when you can build a complete, valid argument object from the conversation
+- {"action":"clarify","question":"<one focused question>"}  when a required value is missing or ambiguous
+- {"action":"unsupported","message":"<short explanation>"}  when the user clearly wants a configuration change that no available tool supports (e.g. deleting a resource when only create/update tools exist)
+- {"action":"none"}  when this is not actually a configuration change
+
+Rules:
+- Use each tool's "required" parameters to decide whether you have enough information.
+- NEVER invent values the user did not give. If the user asks to create a resource but does not provide a name, use "clarify" to ask for the name.
+- For "m2m", "machine-to-machine", or "non-interactive" applications, pass app_type "non_interactive" (Auth0's type for M2M). Only pass app_type when the user implies one.
+- If a required parameter is unknown, use "clarify" and ask for exactly ONE thing.
+- Reserve "unsupported" and "call" for explicit requests to change configuration. A question or informational request (e.g. "what is passkey authentication?") is NOT a change request — use "none".
+- Do NOT ask for the tenant id or domain — it is already known.
+- Never claim or perform an action outside these tools.`;
+
+  let plan;
+  try {
+    const raw = await invokeNovaPro(plannerPrompt, messages, { maxTokens: 800, temperature: 0.1 });
+    plan = extractJsonObject(raw);
+  } catch (err) {
+    console.warn('[chat] MCP planner failed:', err.message);
+    return null;
+  }
+
+  if (!plan || plan.action === 'none') return null;
+
+  if (plan.action === 'unsupported') {
+    const msg = typeof plan.message === 'string' && plan.message.trim()
+      ? plan.message.trim()
+      : `That configuration change isn't something I can apply yet for "${tenantId}". I can create and update applications, resource servers, actions, and forms.`;
+    return msg;
+  }
+
+  if (plan.action === 'clarify' && typeof plan.question === 'string' && plan.question.trim()) {
+    return plan.question.trim();
+  }
+
+  if (plan.action === 'call' && typeof plan.tool === 'string') {
+    const tool = tools.find((t) => t.name === plan.tool);
+    if (!tool) return null;
+    const args = plan.arguments && typeof plan.arguments === 'object' ? plan.arguments : {};
+
+    let resultText;
+    try {
+      const result = await mcp.callTool(tenantId, ctx, plan.tool, args);
+      resultText = mcp.toolResultToText(result);
+    } catch (err) {
+      console.warn('[chat] MCP tools/call failed:', err.message);
+      return `I tried to apply that change to "${tenantId}" but it failed: ${err.message}`;
+    }
+
+    const summaryPrompt = `You are the DVLY Solutions assistant. You just applied a change to the user's own managed Auth0 tenant using an MCP tool.
+Tenant: ${tenantId}
+Tool: ${plan.tool}
+Arguments: ${JSON.stringify(args)}
+Tool result:
+${resultText}
+
+Write a concise, friendly confirmation (2–3 sentences) of what was done. Report concrete values from the tool result (e.g. application name, client id, type). If an application was created, note that its client secret is redacted for security and point the user to the Auth0 dashboard. If the result reports an error, explain it briefly. Never invent details, IDs, or secrets not present in the tool result. Do not ask a follow-up sales question.`;
+
+    try {
+      const summary = await invokeNovaPro(summaryPrompt, [{ role: 'user', content: [{ text: message }] }], { maxTokens: 400, temperature: 0.3 });
+      return summary.trim() || `Done — I applied the change to "${tenantId}".`;
+    } catch (err) {
+      console.warn('[chat] MCP summary failed:', err.message);
+      return `Done — I applied the change to "${tenantId}".`;
+    }
+  }
+
+  return null;
 }
 
 module.exports = async function chatHandler(req, res) {
@@ -254,11 +404,19 @@ module.exports = async function chatHandler(req, res) {
   const isUsageQuery = USAGE_INTENT_RE.test(message);
   let chartToken = ''; // [[CHART:{...}]] appended to the response for rendering
 
+  // Resolve the tenants this user may act on (sub first, email fallback). Used by
+  // both the usage-data injection and the tenant-configuration (MCP) path below.
+  let allowedTenants = [];
+  if (authenticated && userId) {
+    try {
+      allowedTenants = await getAllowedTenants(userId, sessionEmail);
+    } catch (err) {
+      console.warn('[chat] Tenant lookup failed:', err.message);
+    }
+  }
+
   if (isUsageQuery && authenticated && userId) {
     try {
-      // Resolve allowed tenants for this user (sub first, email fallback)
-      const allowedTenants = await getAllowedTenants(userId, sessionEmail);
-
       if (allowedTenants.length === 0) {
         // User is authenticated but has no tenant mapping — tell the model
         systemPrompt += `\n\nUSAGE DATA: The authenticated user (${sessionEmail ?? userId}) has no tenant assigned in the system. Inform them that their account does not yet have a tenant configured, and they should contact support@dvlysolutions.com to get set up.`;
@@ -322,6 +480,23 @@ Summarise the above figures in plain language. For logins data, report the dates
     { role: 'user', content: [{ text: message }] }
   ];
 
+  // --- Tenant configuration (MCP) routing ---
+  // When a signed-in user asks to change their tenant's config, route the request
+  // to the tenant's MCP tools instead of the advisory prompt. A null result means
+  // "not actually a config change" — fall through to normal chat.
+  if (authenticated && isTenantConfigIntent(message)) {
+    try {
+      const configReply = await maybeHandleTenantConfig({
+        authenticated, userId, sessionEmail, allowedTenants, message, messages,
+      });
+      if (configReply) {
+        return res.json({ response: configReply, userId });
+      }
+    } catch (err) {
+      console.warn('[chat] Tenant config handling error:', err.message);
+    }
+  }
+
   try {
     const reply = await invokeNovaPro(systemPrompt, messages);
 
@@ -331,7 +506,10 @@ Summarise the above figures in plain language. For logins data, report the dates
     // in a fresh session (e.g. right after e-signing the MNDA) where few assistant
     // turns exist in the current request's history.
     const userMessage = (message || '').toLowerCase();
-    const hasExplicitSchedulingIntent = /\b(schedule|book|set up a (?:call|meeting|demo)|let'?s (?:talk|meet|get on a call)|meeting|call|demo)\b/.test(userMessage);
+    // Obvious scheduling phrases only — a bare "call"/"meeting"/"demo" must NOT
+    // trigger the widget (e.g. a tenant named "...-demo" or "how do I add a
+    // custom login page to my app" are not scheduling intent).
+    const hasExplicitSchedulingIntent = /\b(schedule|book|set ?up a (?:call|meeting|demo|chat)|arrange a (?:call|meeting|demo|chat)|let'?s (?:talk|meet|get on a call|hop on a call|jump on a call)|get on a call|hop on a call|jump on a call|(?:see|get|request|watch) a demo|book some time|schedule some time|talk to (?:someone|your team|the team|a human|an expert)|speak to (?:someone|your team|the team|a human|an expert))\b/.test(userMessage);
     // Explicit request to sign a NEW/additional MNDA — only this overrides a company that already has one.
     const hasExplicitNewMndaIntent = /\b(new|another|additional|re-sign|renew|update|replace)\b/.test(userMessage) && /\b(mnda|nda|mutual non[- ]?disclosure|non-disclosure)\b/.test(userMessage);
 

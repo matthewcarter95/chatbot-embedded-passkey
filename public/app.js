@@ -214,6 +214,10 @@ window.sendMessage = async function sendMessage() {
     reply = reply.replace(/\[START_ASSESSMENT\]/g, '').trim();
     const hasAssessmentTrigger = hasAssessmentMarker || data.hasAssessmentTrigger;
 
+    // Check for managed-tenant provisioning trigger
+    const hasProvisionIntent = reply.includes('[PROVISION_TENANT]');
+    reply = reply.replace(/\[PROVISION_TENANT\]/g, '').trim();
+
     conversationHistory.push({ role: 'assistant', content: reply });
     appendMessage(reply, 'assistant');
     if (chartSpec) renderChart(chartSpec);
@@ -231,6 +235,11 @@ window.sendMessage = async function sendMessage() {
     // Open CMM assessment panel when AI detects assessment intent
     if (hasAssessmentTrigger && !assessmentState.active) {
       setTimeout(() => startAssessment(), 500);
+    }
+
+    // Provision a managed Auth0 tenant for the signed-in user
+    if (hasProvisionIntent) {
+      setTimeout(() => provisionTenant(message), 300);
     }
   } catch (err) {
     appendMessage('Sorry, something went wrong. Please try again.', 'assistant error');
@@ -335,6 +344,134 @@ function renderChart(spec) {
     console.warn('Chart render failed', err);
     wrap.remove();
   }
+  box.scrollTop = box.scrollHeight;
+}
+
+// ---------------------------------------------------------------------------
+// Managed tenant provisioning
+// ---------------------------------------------------------------------------
+// Handles the [PROVISION_TENANT] marker: calls /api/provision-tenant with the
+// signed-in user's session, then surfaces the resulting tenant card.
+window.provisionTenant = async function provisionTenant(requestedText) {
+  if (!currentUser?.accessToken) {
+    appendMessage('Please sign in first to create a tenant.', 'assistant error');
+    return;
+  }
+  const requestedName = extractTenantName(requestedText);
+  appendMessage(
+    requestedName
+      ? `Creating your tenant "${requestedName}". Provisioning and configuration typically take about a minute...`
+      : 'Creating your tenant. Provisioning and configuration typically take about a minute...',
+    'assistant'
+  );
+
+  try {
+    const res = await fetch(`${API_BASE}/api/provision-tenant`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${currentUser.accessToken}`,
+      },
+      body: JSON.stringify({
+        idToken: currentUser.idToken ?? null,
+        email: currentUser.email ?? null,
+        tenant_name: requestedName || null,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Tenant provisioning failed');
+
+    renderTenantCard(data);
+    if (data.ready) {
+      appendMessage(`Your tenant ${data.domain} is live and fully configured. Ask me for usage data any time.`, 'assistant');
+    } else {
+      const detail = data.error ? ` (${data.error})` : '';
+      appendMessage(
+        `Your tenant ${data.domain || data.tenant_name} is created and finishing configuration (${data.status})${detail}. ` +
+        `I'll let you know as soon as it's ready.`,
+        'assistant'
+      );
+      const final = await pollTenantUntilReady(data.tenant_id, currentUser.accessToken);
+      if (final && final.status === 'ready') {
+        appendMessage(`Your tenant ${final.domain || data.domain} is now fully configured and ready to use.`, 'assistant');
+      } else if (final && final.status === 'failed') {
+        appendMessage(`Configuration of your tenant ran into a problem${final.error ? `: ${final.error}` : ''}.`, 'assistant error');
+      }
+    }
+  } catch (err) {
+    appendMessage(`Couldn't create your tenant: ${err.message}`, 'assistant error');
+  }
+};
+
+// Polls /api/tenant-status until the tenant is ready/failed or the budget runs out.
+async function pollTenantUntilReady(tenantId, token, attempts = 20, intervalMs = 3000) {
+  for (let i = 0; i < attempts; i++) {
+    await new Promise((r) => setTimeout(r, intervalMs));
+    try {
+      const res = await fetch(`${API_BASE}/api/tenant-status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        body: JSON.stringify({ tenant_id: tenantId }),
+      });
+      const s = await res.json();
+      if (res.ok && (s.status === 'ready' || s.status === 'failed')) return s;
+    } catch { /* transient — keep polling */ }
+  }
+  return null;
+}
+
+// Extracts a requested tenant name from the user's message, if any.
+// Handles quoted names ("strategic-011"), "called/named X", and slug-like tokens.
+function extractTenantName(text) {
+  if (!text) return null;
+  const quoted = text.match(/['"]([a-z0-9][a-z0-9 _-]{1,61})['"]/i);
+  if (quoted) return quoted[1].trim();
+  const named = text.match(/\b(?:called|named|name it)\s+([a-z0-9][a-z0-9_-]{1,61})/i);
+  if (named) return named[1].trim();
+  const slug = text.match(/\b([a-z][a-z0-9]+(?:-[a-z0-9]+)+)\b/i);
+  if (slug && /\d/.test(slug[1])) return slug[1].trim();
+  return null;
+}
+
+// Renders a tenant summary card (tenant ID + MCP endpoint) into the chat feed.
+function renderTenantCard(info) {
+  const box = document.getElementById('chatBox');
+  const wrap = document.createElement('div');
+  wrap.className = 'message assistant';
+
+  const card = document.createElement('div');
+  card.style.cssText = 'border:1px solid #cbd5e1;border-radius:10px;padding:12px 14px;background:#f8fafc;max-width:520px;';
+
+  const title = document.createElement('div');
+  title.style.cssText = 'font-weight:600;margin-bottom:8px;';
+  title.textContent = `${info.ready ? 'Tenant ready' : 'Tenant created'} — ${info.domain || ''}`;
+
+  const body = document.createElement('div');
+  body.style.cssText = 'font-size:12px;color:#475569;line-height:1.7;';
+  const rows = [
+    ['Tenant ID', info.tenant_id],
+    ['Domain', info.domain],
+    ['Status', info.status],
+    ['MCP Server', info.mcp_endpoint],
+  ];
+  for (const [label, value] of rows) {
+    if (!value) continue;
+    const row = document.createElement('div');
+    const key = document.createElement('span');
+    key.textContent = label + ': ';
+    key.style.fontWeight = '600';
+    const code = document.createElement('code');
+    code.textContent = value;
+    code.style.wordBreak = 'break-all';
+    row.appendChild(key);
+    row.appendChild(code);
+    body.appendChild(row);
+  }
+
+  card.appendChild(title);
+  card.appendChild(body);
+  wrap.appendChild(card);
+  box.appendChild(wrap);
   box.scrollTop = box.scrollHeight;
 }
 
