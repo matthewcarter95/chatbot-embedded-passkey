@@ -2,7 +2,7 @@ const { BedrockRuntimeClient, InvokeModelCommand } = require('@aws-sdk/client-be
 const { BedrockAgentRuntimeClient, RetrieveCommand } = require('@aws-sdk/client-bedrock-agent-runtime');
 const { jwtVerify, createRemoteJWKSet } = require('jose');
 const hubspot = require('./hubspot');
-const { getAllowedTenants } = require('./tenant');
+const { getAllowedTenants, getTenantInventory } = require('./tenant');
 const { getUsageData, buildChartSpec } = require('./usage');
 const mcp = require('./mcp');
 
@@ -103,6 +103,8 @@ TENANT PROVISIONING:
 TENANT CONFIGURATION:
 - For a signed-in user who owns a managed tenant, you can apply REAL Auth0 configuration changes — create/update applications (including machine-to-machine), connections, resource servers/APIs, actions, rules, log streams, branding, prompts, and more — through the tenant's hosted MCP tools.
 - Never claim a change was made unless it actually was. Never invent client IDs, secrets, URLs, or results. The system routes configuration requests to the tools and reports back the real outcome.
+- The user's Auth0 user id (the "sub", e.g. "auth0|...") is NOT a tenant id and must never be presented as one. Tenants are identified by the tenant_id values given in MANAGED AUTH0 TENANTS, and are referred to by their human-readable name.
+- When the user names a tenant (e.g. "strategic-randomname-for-test"), act on that named tenant — the system translates the name to the correct tenant_id for any operation that needs it. Never ask the user for the tenant_id.
 - If a required detail is missing before a change can be made (e.g. an application name or type), ask ONE focused clarifying question first, then apply the change once they answer.
 - If the visitor is not signed in or has no managed tenant yet, explain that they need a tenant first and offer to create one (see TENANT PROVISIONING).`;
 
@@ -186,7 +188,7 @@ function extractJsonObject(text) {
  * to fall through to the normal chat path (e.g. the planner decides this isn't
  * actually a config change).
  */
-async function maybeHandleTenantConfig({ authenticated, userId, sessionEmail, allowedTenants, message, messages }) {
+async function maybeHandleTenantConfig({ authenticated, userId, sessionEmail, allowedTenants, tenantInventory, message, messages }) {
   if (!authenticated || !userId) {
     return "To change your tenant's configuration, please sign in first using the passkey button — then I can apply the change for you.";
   }
@@ -194,15 +196,22 @@ async function maybeHandleTenantConfig({ authenticated, userId, sessionEmail, al
     return "You're signed in, but you don't have a managed tenant yet. Ask me to create one and I'll provision and configure it — after that I can apply configuration changes.";
   }
 
-  // Pick the tenant. One → use it; several → use a name mentioned in the message
-  // or ask which one (a deterministic clarification, never a guess).
-  let tenantId = allowedTenants[0];
-  if (allowedTenants.length > 1) {
-    const lower = message.toLowerCase();
-    const named = allowedTenants.find((t) => lower.includes(t.toLowerCase()));
-    if (named) tenantId = named;
-    else return `You have more than one tenant (${allowedTenants.join(', ')}). Which one should I update?`;
+  // Pick the tenant. The user refers to tenants by their human-readable name, so
+  // resolve a name (or an explicit id) mentioned in the message against the
+  // inventory. One tenant → use it; several and no match → ask which one.
+  const tenantCatalog = (tenantInventory && tenantInventory.length)
+    ? tenantInventory
+    : allowedTenants.map((id) => ({ tenant_id: id }));
+  const lower = message.toLowerCase();
+  let pick = tenantCatalog.find((t) =>
+    (t.tenant_name && lower.includes(String(t.tenant_name).toLowerCase())) ||
+    (t.tenant_id && lower.includes(String(t.tenant_id).toLowerCase())));
+  if (!pick && tenantCatalog.length === 1) pick = tenantCatalog[0];
+  if (!pick) {
+    const labels = tenantCatalog.map((t) => t.tenant_name || t.tenant_id).join(', ');
+    return `You have more than one tenant (${labels}). Which one should I update?`;
   }
+  const tenantId = pick.tenant_id;
 
   const ctx = { sub: userId, email: sessionEmail };
 
@@ -224,6 +233,7 @@ async function maybeHandleTenantConfig({ authenticated, userId, sessionEmail, al
   }));
 
   const plannerPrompt = `You are a configuration planner for a managed Auth0 tenant owned by the current user.
+Tenant name: ${pick.tenant_name || '(unnamed)'}
 Tenant id: ${tenantId}
 
 You may act ONLY through the MCP tools listed below. Never invent tool names or parameters.
@@ -415,6 +425,31 @@ module.exports = async function chatHandler(req, res) {
     }
   }
 
+  // Enrich the user's tenant ids into a name/domain/status inventory and inject it
+  // so the assistant can answer "what tenants do I have?" and translate a
+  // human-readable name into the tenant_id control-plane operations require.
+  let tenantInventory = [];
+  if (authenticated && allowedTenants.length > 0) {
+    try {
+      tenantInventory = await getTenantInventory(allowedTenants);
+    } catch (err) {
+      console.warn('[chat] Tenant inventory failed:', err.message);
+    }
+    if (tenantInventory.length > 0) {
+      systemPrompt += `\n\nMANAGED AUTH0 TENANTS — the signed-in user's tenants (authoritative; use this list for any question about which tenants they have and their names, ids, domains, or status):\n` +
+        tenantInventory.map((t) => {
+          const parts = [`- name: ${t.tenant_name || '(unknown)'}`, `tenant_id: ${t.tenant_id}`];
+          if (t.domain) parts.push(`domain: ${t.domain}`);
+          if (t.status) parts.push(`status: ${t.status}`);
+          return parts.join(' | ');
+        }).join('\n') +
+        `\n\nRules for this list:\n` +
+        `- The user refers to tenants by their human-readable NAME. Translate a named tenant to its tenant_id whenever an operation needs it — never ask the user for the id.\n` +
+        `- The user's Auth0 user id (sub) is NOT a tenant id. Never present the sub, nickname, or email as a tenant id or tenant nickname.\n` +
+        `- Never invent tenant ids, names, or domains — only use the values above.`;
+    }
+  }
+
   if (isUsageQuery && authenticated && userId) {
     try {
       if (allowedTenants.length === 0) {
@@ -487,7 +522,7 @@ Summarise the above figures in plain language. For logins data, report the dates
   if (authenticated && isTenantConfigIntent(message)) {
     try {
       const configReply = await maybeHandleTenantConfig({
-        authenticated, userId, sessionEmail, allowedTenants, message, messages,
+        authenticated, userId, sessionEmail, allowedTenants, tenantInventory, message, messages,
       });
       if (configReply) {
         return res.json({ response: configReply, userId });

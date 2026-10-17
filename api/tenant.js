@@ -13,6 +13,7 @@
 
 const { DynamoDBClient, QueryCommand } = require('@aws-sdk/client-dynamodb');
 const { unmarshall } = require('@aws-sdk/util-dynamodb');
+const mcp = require('./mcp');
 
 const AWS_REGION  = process.env.AWS_REGION  || 'us-east-1';
 const TABLE_NAME  = process.env.TENANT_TABLE || 'dvly-user-tenant-map';
@@ -73,4 +74,45 @@ async function getAllowedTenants(userId, email = null) {
   }
 }
 
-module.exports = { getAllowedTenants };
+/**
+ * Resolve human-readable details (name, domain, status) for a set of tenant ids
+ * via the DVLY Reports service. The mapping table stores only tenant ids, so this
+ * enriches them into a tenant inventory the assistant can talk about by name.
+ *
+ * @param {string[]} tenantIds
+ * @returns {Promise<Array<{tenant_id:string, tenant_name?:string, domain?:string, status?:string}>>}
+ */
+async function getTenantInventory(tenantIds) {
+  const ids = (tenantIds || []).filter(Boolean);
+  if (ids.length === 0) return [];
+
+  // One M2M token shared across the fan-out; if it fails, fall back to bare ids.
+  let token = null;
+  try {
+    token = await mcp.getM2MToken();
+  } catch (err) {
+    console.warn('[tenant] inventory M2M token failed:', err.message);
+  }
+
+  return Promise.all(ids.map(async (id) => {
+    if (!token) return { tenant_id: id };
+    try {
+      const res = await fetch(`${mcp.REPORTS_API_URL}/tenants/${encodeURIComponent(id)}/status`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+      });
+      if (!res.ok) return { tenant_id: id };
+      const body = await res.json();
+      return {
+        tenant_id:   body.tenant_id || id,
+        tenant_name: body.tenant_name,
+        domain:      body.domain,
+        status:      body.status,
+      };
+    } catch (err) {
+      console.warn(`[tenant] inventory lookup failed for ${id}:`, err.message);
+      return { tenant_id: id };
+    }
+  }));
+}
+
+module.exports = { getAllowedTenants, getTenantInventory };

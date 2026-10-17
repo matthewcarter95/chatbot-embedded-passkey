@@ -125,4 +125,4 @@ function toolResultToText(result) {
   return result?.isError ? `ERROR: ${text}` : text;
 }
 
-module.exports = { listTools, callTool, toolResultToText, MCP_PROTOCOL_VERSION };
+module.exports = { listTools, callTool, toolResultToText, getM2MToken, REPORTS_API_URL, MCP_PROTOCOL_VERSION };
