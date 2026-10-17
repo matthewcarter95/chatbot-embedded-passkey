@@ -167,10 +167,52 @@ async function retrieveFromKB(query, maxResults = 5) {
 // separately by the [PROVISION_TENANT] flow, so it is deliberately not matched
 // here (no resource noun).
 const TCONFIG_MUTATION_RE = /\b(add|create|make|register|set ?up|configure|update|change|modify|edit|enable|disable|delete|remove|rotate|regenerate|reset|generate|turn (?:on|off)|assign|grant|rename|attach|detach)\b/i;
-const TCONFIG_RESOURCE_RE = /\b(client|application|app\b|m2m|machine[- ]to[- ]machine|spa|native|connection|social|database|action|trigger|resource server|api\b|scope|grant|audience|rule|hook|log ?stream|branding|prompt|universal login|email template|organization|role|permission|password|passkey|secret|client[_ ]?id|credential)\b/i;
+const TCONFIG_RESOURCE_RE = /\b(client|application|app|m2m|machine[- ]to[- ]machine|spa|native|connection|social|database|action|trigger|resource server|api|scope|grant|audience|rule|hook|log ?stream|logs?|branding|prompt|universal login|email template|organization|role|permission|password|passkey|secret|client[_ ]?id|credential)s?\b/i;
 
 function isTenantConfigIntent(message) {
   return TCONFIG_MUTATION_RE.test(message) && TCONFIG_RESOURCE_RE.test(message);
+}
+
+// Read/list requests against the user's OWN tenant (e.g. "list applications",
+// "show me the actions", "what applications do I have"). Routed to the tenant MCP
+// read tools instead of the advisory LLM so the data returned is real.
+// Only treated as a tenant read when it is scoped to the tenant: an imperative
+// read verb, a possessive, or an explicit tenant name — so general knowledge
+// questions like "what is passkey authentication?" are NOT captured.
+const TCONFIG_IMPERATIVE_READ_RE = /\b(list|show|get|fetch|display|view|see|find|retrieve|describe|enumerate)\b/i;
+const TCONFIG_POSSESSIVE_RE = /\b(my|i have|do i have|i own|mine)\b/i;
+function isTenantReadIntent(message, tenantNames) {
+  if (!TCONFIG_RESOURCE_RE.test(message)) return false;
+  if (TCONFIG_IMPERATIVE_READ_RE.test(message)) return true;
+  if (TCONFIG_POSSESSIVE_RE.test(message)) return true;
+  const lower = message.toLowerCase();
+  return (tenantNames || []).some((n) => n && lower.includes(String(n).toLowerCase()));
+}
+
+// A pure list request (not a specific-item "get") can be served by a deterministic
+// list tool, bypassing the LLM planner entirely.
+const TCONFIG_LIST_VERB_RE = /\b(list|show|display|view|see|all|what|which|enumerate|how many)\b/i;
+const READ_LIST_TOOL_MAP = [
+  { re: /\b(applications?|apps?|clients?)\b/i, tool: 'auth0_list_applications' },
+  { re: /\b(actions?)\b/i, tool: 'auth0_list_actions' },
+  { re: /\b(resource servers?|apis?|audiences?)\b/i, tool: 'auth0_list_resource_servers' },
+  { re: /\b(forms?)\b/i, tool: 'auth0_list_forms' },
+  { re: /\blogs?\b/i, tool: 'auth0_list_logs' },
+];
+function pickReadTool(message) {
+  for (const { re, tool } of READ_LIST_TOOL_MAP) {
+    if (re.test(message)) return tool;
+  }
+  return null;
+}
+
+// "what tenants do I have?" / "list my tenants" — answered deterministically from
+// the injected inventory, never by the LLM.
+const TENANT_LIST_NOUN_RE = /\b(tenants?|tenant ids?|tenant names?|managed tenants?)\b/i;
+const TENANT_LIST_VERB_RE = /\b(list|show|what|which|tell me|display|see|view|how many|enumerate)\b/i;
+function isTenantListIntent(message) {
+  const m = message.toLowerCase();
+  return TENANT_LIST_NOUN_RE.test(m) && TENANT_LIST_VERB_RE.test(m);
 }
 
 /** Pull the first JSON object out of an LLM response. */
@@ -251,17 +293,32 @@ Rules:
 - NEVER invent values the user did not give. If the user asks to create a resource but does not provide a name, use "clarify" to ask for the name.
 - For "m2m", "machine-to-machine", or "non-interactive" applications, pass app_type "non_interactive" (Auth0's type for M2M). Only pass app_type when the user implies one.
 - If a required parameter is unknown, use "clarify" and ask for exactly ONE thing.
-- Reserve "unsupported" and "call" for explicit requests to change configuration. A question or informational request (e.g. "what is passkey authentication?") is NOT a change request — use "none".
+- READ requests: when the user asks to SEE or LIST this tenant's own resources (e.g. "list applications", "show me the actions", "what resource servers do I have"), choose the matching read tool (auth0_list_* or auth0_get_*) and call it. Never answer these from your own knowledge.
+- WRITE requests: use "call" with the matching create/update tool. Use "clarify" when required values are missing.
+- A general knowledge question that is NOT about this tenant's own resources (e.g. "what is passkey authentication?") is NOT a request — use "none".
+- Use "unsupported" only when the user clearly wants an operation no available tool can do (e.g. deleting a resource when only create/update tools exist).
 - Do NOT ask for the tenant id or domain — it is already known.
 - Never claim or perform an action outside these tools.`;
 
-  let plan;
-  try {
-    const raw = await invokeNovaPro(plannerPrompt, messages, { maxTokens: 800, temperature: 0.1 });
-    plan = extractJsonObject(raw);
-  } catch (err) {
-    console.warn('[chat] MCP planner failed:', err.message);
-    return null;
+  // Deterministic read fast-path: a simple "list <resources>" request is served by
+  // the matching list tool directly so the data returned is real and can't be
+  // hallucinated by the planner.
+  let plan = null;
+  if (!isTenantConfigIntent(message) && TCONFIG_LIST_VERB_RE.test(message)) {
+    const readTool = pickReadTool(message);
+    if (readTool && tools.some((t) => t.name === readTool)) {
+      plan = { action: 'call', tool: readTool, arguments: {} };
+    }
+  }
+
+  if (!plan) {
+    try {
+      const raw = await invokeNovaPro(plannerPrompt, messages, { maxTokens: 800, temperature: 0.1 });
+      plan = extractJsonObject(raw);
+    } catch (err) {
+      console.warn('[chat] MCP planner failed:', err.message);
+      return null;
+    }
   }
 
   if (!plan || plan.action === 'none') return null;
@@ -281,6 +338,7 @@ Rules:
     const tool = tools.find((t) => t.name === plan.tool);
     if (!tool) return null;
     const args = plan.arguments && typeof plan.arguments === 'object' ? plan.arguments : {};
+    const isRead = /_(list|get)_/i.test(plan.tool);
 
     let resultText;
     try {
@@ -288,10 +346,25 @@ Rules:
       resultText = mcp.toolResultToText(result);
     } catch (err) {
       console.warn('[chat] MCP tools/call failed:', err.message);
-      return `I tried to apply that change to "${tenantId}" but it failed: ${err.message}`;
+      return isRead
+        ? `I couldn't read that from "${pick.tenant_name || tenantId}" right now (${err.message}). Please try again in a moment.`
+        : `I tried to apply that change to "${pick.tenant_name || tenantId}" but it failed: ${err.message}`;
     }
 
-    const summaryPrompt = `You are the DVLY Solutions assistant. You just applied a change to the user's own managed Auth0 tenant using an MCP tool.
+    const summaryPrompt = isRead
+      ? `You are the DVLY Solutions assistant. You just ran a READ tool against the user's own managed Auth0 tenant. Report the REAL result faithfully.
+Tenant: ${pick.tenant_name || tenantId} (${tenantId})
+Tool: ${plan.tool}
+Tool result:
+${resultText}
+
+Rules:
+- Report ONLY what is present in the tool result. NEVER invent or guess names, client ids, types, or counts.
+- If the result lists resources, present them as a concise markdown list, one per line, showing each item's name and its key id. If the list is empty, say there are none.
+- If a specific item was requested but not found, say so plainly.
+- Use plain text only — do not use backticks, code fences, or JSON.
+- Keep it short and factual. Do not ask a sales question.`
+      : `You are the DVLY Solutions assistant. You just applied a change to the user's own managed Auth0 tenant using an MCP tool.
 Tenant: ${tenantId}
 Tool: ${plan.tool}
 Arguments: ${JSON.stringify(args)}
@@ -301,11 +374,14 @@ ${resultText}
 Write a concise, friendly confirmation (2–3 sentences) of what was done. Report concrete values from the tool result (e.g. application name, client id, type). If an application was created, note that its client secret is redacted for security and point the user to the Auth0 dashboard. If the result reports an error, explain it briefly. Never invent details, IDs, or secrets not present in the tool result. Do not ask a follow-up sales question.`;
 
     try {
-      const summary = await invokeNovaPro(summaryPrompt, [{ role: 'user', content: [{ text: message }] }], { maxTokens: 400, temperature: 0.3 });
-      return summary.trim() || `Done — I applied the change to "${tenantId}".`;
+      const summary = await invokeNovaPro(summaryPrompt, [{ role: 'user', content: [{ text: message }] }], { maxTokens: 500, temperature: 0.2 });
+      return summary.trim() || (isRead
+        ? `Here are the results from "${pick.tenant_name || tenantId}".`
+        : `Done — I applied the change to "${tenantId}".`);
     } catch (err) {
       console.warn('[chat] MCP summary failed:', err.message);
-      return `Done — I applied the change to "${tenantId}".`;
+      // For reads, fall back to the raw tool output so real data is never lost.
+      return isRead ? resultText : `Done — I applied the change to "${tenantId}".`;
     }
   }
 
@@ -450,6 +526,34 @@ module.exports = async function chatHandler(req, res) {
     }
   }
 
+  // Deterministic tenant list: answer straight from the inventory so the reply is
+  // always complete and accurate (never truncated or hallucinated by the model).
+  // Takes precedence over the broad usage-intent regex (e.g. "how many tenants…").
+  const tenantNames = tenantInventory.map((t) => t.tenant_name).filter(Boolean);
+  if (authenticated && isTenantListIntent(message) &&
+      !isTenantConfigIntent(message) && !isTenantReadIntent(message, tenantNames)) {
+    const rows = tenantInventory.length
+      ? tenantInventory
+      : allowedTenants.map((id) => ({ tenant_id: id }));
+    if (rows.length === 0) {
+      return res.json({
+        response: "You don't have any managed Auth0 tenants yet. Ask me to create one and I'll provision and configure it for you.",
+        userId,
+      });
+    }
+    const intro = rows.length === 1
+      ? 'You have one managed Auth0 tenant:'
+      : `You have ${rows.length} managed Auth0 tenants:`;
+    const lines = rows.map((t) => {
+      const bits = [t.tenant_name ? `**${t.tenant_name}**` : `**${t.tenant_id}**`];
+      bits.push(`tenant_id: ${t.tenant_id}`);
+      if (t.domain) bits.push(`domain: ${t.domain}`);
+      if (t.status) bits.push(`status: ${t.status}`);
+      return `- ${bits.join(' — ')}`;
+    });
+    return res.json({ response: `${intro}\n${lines.join('\n')}`, userId });
+  }
+
   if (isUsageQuery && authenticated && userId) {
     try {
       if (allowedTenants.length === 0) {
@@ -515,11 +619,11 @@ Summarise the above figures in plain language. For logins data, report the dates
     { role: 'user', content: [{ text: message }] }
   ];
 
-  // --- Tenant configuration (MCP) routing ---
-  // When a signed-in user asks to change their tenant's config, route the request
-  // to the tenant's MCP tools instead of the advisory prompt. A null result means
-  // "not actually a config change" — fall through to normal chat.
-  if (authenticated && isTenantConfigIntent(message)) {
+  // --- Tenant configuration / read (MCP) routing ---
+  // When a signed-in user asks to change OR read their tenant's config, route the
+  // request to the tenant's MCP tools instead of the advisory prompt. A null result
+  // means "not actually a tenant request" — fall through to normal chat.
+  if (authenticated && (isTenantConfigIntent(message) || isTenantReadIntent(message, tenantNames))) {
     try {
       const configReply = await maybeHandleTenantConfig({
         authenticated, userId, sessionEmail, allowedTenants, tenantInventory, message, messages,
