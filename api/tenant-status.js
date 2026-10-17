@@ -22,6 +22,10 @@ const M2M_CLIENT_SECRET = process.env.AUTH0_M2M_CLIENT_SECRET;
 const METRICS_AUDIENCE  = process.env.AUTH0_METRICS_AUDIENCE || 'api://metrics';
 const REPORTS_API_URL   = (process.env.REPORTS_API_URL ||
   'https://vn82pol5a6.execute-api.us-east-1.amazonaws.com').replace(/\/$/, '');
+// Canonical public MCP host (see provision-tenant.js). The endpoint reported to
+// agents must use this host, which matches the per-tenant resource-server audience.
+const MCP_BASE_URL      = (process.env.MCP_BASE_URL ||
+  'https://ciam-mcp.dvlysolutions.com').replace(/\/$/, '');
 
 let _jwks = null;
 function getJwks() {
@@ -86,7 +90,7 @@ module.exports = async function tenantStatusHandler(req, res) {
       ok: true,
       ...body,
       ready: body.status === 'ready',
-      mcp_endpoint: `${REPORTS_API_URL}/mcp/${tenantId}`,
+      mcp_endpoint: `${MCP_BASE_URL}/mcp/${tenantId}`,
     });
   } catch (err) {
     console.error('[tenant-status] error:', err.message);

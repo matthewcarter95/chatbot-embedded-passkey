@@ -32,6 +32,11 @@ const M2M_CLIENT_SECRET   = process.env.AUTH0_M2M_CLIENT_SECRET;
 const METRICS_AUDIENCE    = process.env.AUTH0_METRICS_AUDIENCE || 'api://metrics';
 const REPORTS_API_URL     = (process.env.REPORTS_API_URL ||
   'https://vn82pol5a6.execute-api.us-east-1.amazonaws.com').replace(/\/$/, '');
+// Canonical public MCP host. The per-tenant resource-server identifier (and the
+// audience clients must request) is baked in as `${MCP_BASE_URL}/mcp/${tenantId}`,
+// so the endpoint we hand to agents must use this host — not the raw execute-api URL.
+const MCP_BASE_URL        = (process.env.MCP_BASE_URL ||
+  'https://ciam-mcp.dvlysolutions.com').replace(/\/$/, '');
 
 // API Gateway HTTP APIs cap the integration timeout at 30s, so the whole
 // handler must return comfortably under that even though tenant configuration
@@ -204,7 +209,7 @@ module.exports = async function provisionTenantHandler(req, res) {
       configured_at: statusInfo.configured_at ?? null,
       error: statusInfo.error ?? null,
       warning: statusInfo.warning ?? null,
-      mcp_endpoint: `${REPORTS_API_URL}/mcp/${tenantId}`,
+      mcp_endpoint: `${MCP_BASE_URL}/mcp/${tenantId}`,
     });
   } catch (err) {
     console.error('[provision-tenant] error:', err.message);
