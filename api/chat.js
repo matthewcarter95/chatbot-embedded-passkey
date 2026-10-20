@@ -223,6 +223,38 @@ const REPORT_TOOLS = [
         required: ['tenant_id', 'id']
       }
     }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'start_security_scan',
+      description: 'Start a read-only security and configuration audit (auth0-checkmate) of a tenant you created. It runs in the background for a few minutes; returns a scan_id to poll with get_security_scan. Only one scan per tenant can run at a time.',
+      parameters: {
+        type: 'object',
+        properties: {
+          tenant_id: { type: 'string', description: 'The tenant_id returned by create_auth0_tenant' },
+          validators: { type: 'array', items: { type: 'string' }, description: 'Optional validator names to run (e.g. checkBruteForce). Omit to run all.' }
+        },
+        required: ['tenant_id']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_security_scan',
+      description: 'Get the status and findings of a security scan. status is running, complete, or failed. If warnings is non-empty, coverage was partial and an empty findings list does not prove the tenant is clean.',
+      parameters: {
+        type: 'object',
+        properties: {
+          tenant_id: { type: 'string', description: 'The tenant_id the scan was started for' },
+          scan_id: { type: 'string', description: 'The scan_id returned by start_security_scan' },
+          min_severity: { type: 'string', enum: ['high', 'moderate', 'low', 'info'], description: 'Only return findings at or above this severity' },
+          limit: { type: 'number', description: 'Max findings to return (default 10)' }
+        },
+        required: ['tenant_id', 'scan_id']
+      }
+    }
   }
 ];  // end REPORT_TOOLS
 
@@ -242,7 +274,9 @@ const MCP_TOOL_PROXY = {
     supported_triggers: [{ id: args.trigger_id, version: 'v3' }]
   }) },
   auth0_update_action: 'auth0_update_action',
-  auth0_deploy_action: 'auth0_deploy_action'
+  auth0_deploy_action: 'auth0_deploy_action',
+  start_security_scan: 'auth0_start_security_scan',
+  get_security_scan: 'auth0_get_security_scan'
 };
 
 async function callAuth0McpTool(toolName, args, bearerToken) {
@@ -389,6 +423,8 @@ module.exports = async (req, res) => {
       'call auth0_list_applications, auth0_create_application, auth0_update_application, ' +
       'auth0_list_actions, auth0_get_action, auth0_create_action, auth0_update_action, and ' +
       'auth0_deploy_action to inspect and manage it conversationally. ' +
+      'You can also run start_security_scan on it and then poll get_security_scan (scans take a few minutes; ' +
+      'tell the user it is running rather than waiting). If a scan result has warnings, say coverage was partial. ' +
       'These only work on tenants that THIS user created — any other tenant_id will be rejected. ' +
       'Always pass the tenant_id. If the user hasn\'t given you one and only one tenant exists in ' +
       'this conversation, use that one; otherwise ask which tenant_id to use. ' +
