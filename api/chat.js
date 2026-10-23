@@ -564,7 +564,7 @@ module.exports = async function chatHandler(req, res) {
         const tenantHintMatch = message.match(/\b(dvly-[a-z0-9_-]+)\b/i);
         const preferredTenant = tenantHintMatch ? tenantHintMatch[1].toLowerCase() : null;
 
-        const result = await getUsageData(allowedTenants, preferredTenant, message, 30);
+        const result = await getUsageData(allowedTenants, preferredTenant, message, 30, { sub: userId, email: sessionEmail });
 
         if (result) {
           // Serialise the usage payload as compact JSON for the model.

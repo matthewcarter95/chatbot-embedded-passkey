@@ -59,14 +59,23 @@ async function getM2MToken() {
   return _cachedToken.token;
 }
 
-async function fetchReport(token, reportPath, tenantId, days = 30) {
+async function fetchReport(token, reportPath, tenantId, days = 30, user = null) {
   const url = new URL(`${REPORTS_API_URL}/reports/${reportPath}`);
   url.searchParams.set('tenant', tenantId);
   url.searchParams.set('days', String(days));
 
+  const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
+  // The reports API authenticates with our M2M (trusted-proxy) client, but
+  // authorizes against the END user's tenants. Forward the end-user identity so
+  // the authorizer can resolve the correct tenant set (mirrors api/mcp.js).
+  if (user?.sub) {
+    headers['X-Auth0-Sub'] = user.sub;
+    headers['X-Auth0-Email'] = user.email || '';
+  }
+
   const res = await fetch(url.toString(), {
     method: 'GET',
-    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+    headers,
   });
 
   if (!res.ok) {
@@ -115,7 +124,7 @@ function selectReports(message) {
  * @param {number} [days=30]
  * @returns {Promise<{ tenantId: string, data: object } | null>}
  */
-async function getUsageData(allowedTenants, preferredTenant = null, userMessage = '', days = 30) {
+async function getUsageData(allowedTenants, preferredTenant = null, userMessage = '', days = 30, user = null) {
   if (!allowedTenants || allowedTenants.length === 0) return null;
 
   const tenantId = (preferredTenant && allowedTenants.includes(preferredTenant))
@@ -128,7 +137,7 @@ async function getUsageData(allowedTenants, preferredTenant = null, userMessage 
   );
 
   try {
-    const result = await Promise.race([_fetchSelectedReports(tenantId, userMessage, days), timeout]);
+    const result = await Promise.race([_fetchSelectedReports(tenantId, userMessage, days, user), timeout]);
     return result;
   } catch (err) {
     console.warn(`[usage] getUsageData(${tenantId}) failed:`, err.message);
@@ -136,14 +145,14 @@ async function getUsageData(allowedTenants, preferredTenant = null, userMessage 
   }
 }
 
-async function _fetchSelectedReports(tenantId, userMessage, days) {
+async function _fetchSelectedReports(tenantId, userMessage, days, user = null) {
   const token = await getM2MToken();
   const reports = selectReports(userMessage);
 
   console.log(`[usage] fetching reports [${reports.join(', ')}] for tenant ${tenantId}`);
 
   const settled = await Promise.allSettled(
-    reports.map(r => fetchReport(token, r, tenantId, days).then(d => ({ report: r, result: d })))
+    reports.map(r => fetchReport(token, r, tenantId, days, user).then(d => ({ report: r, result: d })))
   );
 
   const data = {};
