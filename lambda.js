@@ -45,6 +45,7 @@ const routes = {
   'POST /api/lead':                     () => require('./api/lead'),
   'POST /api/meeting-summary':          () => require('./api/meeting-summary'),
   'POST /api/mnda':                     () => require('./api/docuseal'),
+  'POST /api/managed-msa/init':         () => require('./api/managed-msa'),
   'POST /api/provision-tenant':         () => require('./api/provision-tenant'),
   'POST /api/tenant-status':            () => require('./api/tenant-status'),
 };

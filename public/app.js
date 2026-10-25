@@ -205,6 +205,10 @@ window.sendMessage = async function sendMessage() {
     const hasMeetingTrigger = reply.includes('[SCHEDULE_MEETING]');
     reply = reply.replace(/\[SCHEDULE_MEETING\]/g, '').trim();
 
+    // Check for Managed MSA / contract signing trigger
+    const hasMsaTrigger = reply.includes('[START_MSA]') || reply.includes('[START_CONTRACT]');
+    reply = reply.replace(/\[START_MSA\]/g, '').replace(/\[START_CONTRACT\]/g, '').trim();
+
     // Check for MNDA / DocuSeal signing trigger
     const hasSigningTrigger = reply.includes('[START_SIGNING]');
     reply = reply.replace(/\[START_SIGNING\]/g, '').trim();
@@ -225,6 +229,11 @@ window.sendMessage = async function sendMessage() {
     // Auto-open inline meeting scheduler when AI detects scheduling intent
     if (hasMeetingTrigger) {
       setTimeout(() => showInlineScheduler(), 500);
+    }
+
+    // Start Managed MSA e-sign process when the AI offers one
+    if (hasMsaTrigger) {
+      setTimeout(() => startManagedMsaSigning(), 500);
     }
 
     // Start MNDA e-sign process when the AI offers one
@@ -552,6 +561,39 @@ window.closeInlineScheduler = function closeInlineScheduler() {
 };
 
 // ---------------------------------------------------------------------------
+// Managed CIAM MSA / DocuSeal signing
+// ---------------------------------------------------------------------------
+async function startManagedMsaSigning() {
+  if (!currentUser?.email) return;
+  const headers = { 'Content-Type': 'application/json' };
+  if (currentUser.accessToken) headers['Authorization'] = `Bearer ${currentUser.accessToken}`;
+
+  try {
+    const res = await fetch(`${API_BASE}/api/managed-msa/init`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ email: currentUser.email, name: currentUser.name || currentUser.email.split('@')[0] })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not start the signing process');
+
+    const signingUrl = data.signing_url || data.url || data.submission_url;
+    const box = document.getElementById('chatBox');
+    const div = document.createElement('div');
+    div.className = 'message assistant signing';
+    if (signingUrl) {
+      div.innerHTML = `<div style="margin-bottom:8px;"><strong>Managed CIAM MSA ready to sign</strong><br><span style="font-size:13px;color:var(--muted);">A Managed CIAM Service Agreement has been created for you. Open the document below to review and sign.</span></div><a class="btn-sign" href="${signingUrl}" target="_blank" rel="noopener">✍️ Review &amp; sign the MSA</a>`;
+    } else {
+      div.innerHTML = `<div><strong>MSA created.</strong><br><span style="font-size:13px;color:var(--muted);">Your signing document was created successfully. We&rsquo;ve emailed you to complete it.</span></div>`;
+    }
+    box.appendChild(div);
+    box.scrollTop = box.scrollHeight;
+  } catch (err) {
+    appendMessage("I couldn't start the MSA signing process just yet — I'll note it for after our meeting.", 'assistant error');
+    console.warn('Managed MSA start failed:', err.message);
+  }
+}
+
 // MNDA / DocuSeal signing
 // ---------------------------------------------------------------------------
 async function startMndaSigning() {
