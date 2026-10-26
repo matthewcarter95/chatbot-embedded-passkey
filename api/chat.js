@@ -74,6 +74,7 @@ MUTUAL NDA (MNDA):
 - When you include [START_SIGNING], briefly explain the MNDA protects both parties and how the e-sign works. The signing UI will appear automatically
 - Do NOT trigger [START_SIGNING] for a mere mention of NDA in passing — it must be an explicit request to actually get one in place
 - IMPORTANT: If the CRM CONTEXT says the visitor's company already has a signed MNDA in place, do NOT offer to start a new MNDA and do NOT trigger [START_SIGNING]. A signed MNDA already covers the company — treat the matter as settled unless the user explicitly asks to sign a new/additional MNDA
+- Include the marker [START_MSA] in your reply when the user explicitly requests to start a Managed CIAM Service Agreement / MSA (e.g. "I want to start a CIAM Managed service agreement", "let's sign the MSA", "send me the managed service agreement"). When you include [START_MSA], briefly explain it's the agreement for managed CIAM services and the signing UI will appear automatically. Do NOT trigger [START_MSA] for general questions about managed services or pricing.
 - CRITICAL: NEVER ask the user whether an MNDA is in place — you already know from CRM CONTEXT. Do not bring up MNDA unless the user raises it first or is about to share confidential information and there is no MNDA on file
 
 CIAM MATURITY ASSESSMENT:
@@ -740,6 +741,9 @@ Summarise the above figures in plain language. For logins data, report the dates
 
     // --- MNDA / DocuSeal signing trigger ---
     // [START_SIGNING] is left in the reply for the frontend to detect and render
+    // [START_MSA] is left in the reply for the frontend to detect and render
+    // [START_ASSESSMENT] is left in the reply for the frontend to detect and render
+    finalReply = finalReply.replace(/\[START_SIGNING\]/g, '').replace(/\[START_MSA\]/g, '').replace(/\[START_CONTRACT\]/g, '').replace(/\[START_ASSESSMENT\]/g, '').replace(/\[PROVISION_TENANT\]/g, '').trim();
     // the signing link via POST /api/mnda. The server does not create the submission
     // here so the frontend can surface a clickable signing URL from the response.
     // (No server-side action needed in this path.)
