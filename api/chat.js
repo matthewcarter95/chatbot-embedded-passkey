@@ -98,14 +98,25 @@ TENANT PROVISIONING:
 - DVLY can create a full managed Auth0 tenant for a signed-in user — provisioned and automatically configured with a login prompt, passkey + password connection, an EventBridge log stream, and a hosted MCP server exposing the tenant's Auth0 Management API as tools, pre-registered for Claude, VS Code Copilot, GitHub Copilot CLI, and Zed.
 - Only include the marker [PROVISION_TENANT] when the visitor explicitly asks to create/provision/set up their own tenant, sandbox, trial, instance, or a "tenant" — a real request to actually create one.
 - RULE: Only include [PROVISION_TENANT] for an AUTHENTICATED visitor. If an anonymous visitor asks to create a tenant, tell them to sign in first (passkey button) and DO NOT include the marker.
-- When you trigger it, give a 1–2 sentence warm intro — the provisioning UI drives the actual work; do NOT walk through the steps yourself.
+- IMPORTANT: Before emitting [PROVISION_TENANT], you MUST collect two answers from the user in separate turns. Do NOT skip either prompt, do NOT combine them, and do NOT emit [PROVISION_TENANT] until BOTH have been answered.
+
+  PROMPT 1 — Coding agent selection:
+  Ask: "Which coding agent will you use to manage your CIAM with the MCP server? Supported agents: Claude (Claude.ai / Claude Code), VS Code GitHub Copilot, GitHub Copilot CLI, Zed. You can connect additional agents later."
+  Wait for the user to name one (or say they'll decide later — that is a valid answer; proceed to prompt 2).
+
+  PROMPT 2 — Identity verification (IDV) opt-in:
+  Ask: "Would you like to enable identity verification on registration? This adds a Persona IDV step when users sign up — each verification incurs a per-verification fee per the rate card in your MSA."
+  Wait for a clear yes or no. "Yes", "enable it", "turn it on" = IDV enabled. "No", "not now", "skip" = IDV disabled.
+
+  Only after BOTH prompts are answered, emit [PROVISION_TENANT] with the choices embedded in the message as: [PROVISION_TENANT:agent=<agent_name>:idv=<true|false>]
+  Example: [PROVISION_TENANT:agent=claude:idv=false]
+  Agent name values: claude | vscode | copilot | zed | unknown
+
 - Do NOT include [PROVISION_TENANT] for vague mentions or questions about what a tenant is, pricing, or how it works — just answer and offer to set it up.
 
 POST-PROVISIONING AGENT GUIDANCE:
 - Once a tenant is provisioned and its MCP endpoint is live, it comes pre-registered for the following AI agent clients: Claude (Claude.ai / Claude Code), VS Code (GitHub Copilot extension), GitHub Copilot CLI, and Zed editor.
-- After provisioning completes, present this guidance to the user:
-  "Your tenant is ready. Its MCP server is pre-registered for use with Claude, VS Code Copilot, GitHub Copilot CLI, and Zed. Which agent are you planning to connect first?"
-- Wait for the user to name an agent, then give them the specific connection instructions for that agent (see below). Never give all four sets of instructions at once.
+- After provisioning completes, give the user the connection instructions for the agent they selected during the provisioning prompts. If the agent was "unknown" or they said they'd decide later, ask which one they'd like to connect first.
 - Claude (claude.ai / Claude Code): Tell the user to open Claude settings → Integrations → Add MCP server, enter their MCP endpoint URL, and authenticate when prompted. The endpoint uses OAuth — no API keys or manual secrets needed.
 - VS Code GitHub Copilot: Tell the user to open VS Code settings, search for "MCP", add a server entry pointing to their MCP endpoint URL. Auth is handled via the browser OAuth flow on first use.
 - GitHub Copilot CLI: Tell the user to run "gh copilot mcp add <their MCP endpoint URL>" and follow the OAuth browser prompt.
@@ -693,7 +704,6 @@ Summarise the above figures in plain language. For logins data, report the dates
       /\b(create|provision|spin ?up|set ?up|stand ?up|launch|open|make (?:me|us)|give me|get me|start)\b/.test(userMessage) &&
       /\b(tenant|sandbox|trial|instance|environment|auth0 tenant|ciam tenant)\b/.test(userMessage)
     );
-
     let finalReply = reply;
     // The model must never influence the chart token. Strip anything that looks
     // like a chart token out of the LLM output (it sometimes echoes one from an
@@ -739,18 +749,28 @@ Summarise the above figures in plain language. For logins data, report the dates
       finalReply = finalReply.replace(/\[START_MSA\]/g, '').replace(/\[START_CONTRACT\]/g, '').trim();
     }
 
-    // Tenant provisioning marker guard: only allow [PROVISION_TENANT] for an explicit,
-    // authenticated request. Unauthenticated visitors get a sign-in prompt instead;
-    // stray model-generated markers are stripped when there is no explicit intent.
-    const provisionMarkerPresent = finalReply.includes('[PROVISION_TENANT]');
+    // Tenant provisioning marker guard: only allow [PROVISION_TENANT...] for an explicit,
+    // authenticated request. The model emits a parametrized marker after collecting
+    // the two pre-flight prompts: [PROVISION_TENANT:agent=<name>:idv=<true|false>]
+    // Parse the choices out, then rewrite to the bare [PROVISION_TENANT] the frontend
+    // detects — the choices are forwarded to the provisioning API via req.body additions.
+    const provisionMarkerMatch = finalReply.match(/\[PROVISION_TENANT(?::agent=([^:\]]+))?(?::idv=(true|false))?\]/i);
+    const provisionMarkerPresent = !!provisionMarkerMatch;
     if (hasProvisionIntent || provisionMarkerPresent) {
       if (!authenticated) {
-        finalReply = `I'd be happy to set you up with a managed Auth0 tenant. To do that, please sign in first using the passkey button — it takes about 10 seconds. After signing in, just ask me to create your tenant and I'll provision and configure it (login prompt, passkey connection, EventBridge log stream, and a hosted MCP server pre-registered for Claude, VS Code Copilot, GitHub Copilot CLI, and Zed) for you.`;
+        finalReply = `I'd be happy to set you up with a managed Auth0 tenant. To do that, please sign in first using the passkey button — it takes about 10 seconds. After signing in, just ask me to create your tenant and I'll walk you through two quick questions before we kick it off.`;
       } else {
-        finalReply = `Great — I'll create your managed Auth0 tenant now. Provisioning and configuration usually takes about a minute. Once it's ready, I'll show your MCP endpoint and ask which agent you'd like to connect first.\n\n[PROVISION_TENANT]`;
+        // Stash the parsed choices on the response so the frontend can pass them
+        // to the provisioning API. These are read by the provision-tenant handler.
+        const chosenAgent = provisionMarkerMatch?.[1] ?? 'unknown';
+        const enableIdv   = provisionMarkerMatch?.[2] === 'true';
+        // Rewrite to the bare marker the frontend listens for.
+        finalReply = finalReply.replace(/\[PROVISION_TENANT(?::[^\]]*)?\]/gi, '[PROVISION_TENANT]');
+        // Attach the parsed options to the response payload (read by the frontend).
+        req._provisionOptions = { agent: chosenAgent, enable_idv: enableIdv };
       }
     } else {
-      finalReply = finalReply.replace(/\[PROVISION_TENANT\]/g, '').trim();
+      finalReply = finalReply.replace(/\[PROVISION_TENANT(?::[^\]]*)?\]/gi, '').trim();
     }
 
     // Hard strip [SCHEDULE_MEETING] that slipped through (model sometimes adds it for
@@ -808,7 +828,13 @@ Summarise the above figures in plain language. For logins data, report the dates
 
     // Append the chart token only where the widget can render it — never into
     // HubSpot-synced history (already captured above as finalReply without it).
-    return res.json({ response: finalReply + chartToken, userId, hasAssessmentTrigger: hasExplicitAssessmentIntent });
+    const responsePayload = { response: finalReply + chartToken, userId, hasAssessmentTrigger: hasExplicitAssessmentIntent };
+    // Forward provisioning options (agent choice, IDV preference) to the frontend
+    // so it can pass them to the provision-tenant API when it fires the [PROVISION_TENANT] action.
+    if (req._provisionOptions) {
+      responsePayload.provisionOptions = req._provisionOptions;
+    }
+    return res.json(responsePayload);
   } catch (err) {
     console.error('Bedrock error:', err.name, err.message);
     return res.status(502).json({ error: 'AI service unavailable. Please try again shortly.' });

@@ -23,15 +23,12 @@
  */
 
 const { jwtVerify, createRemoteJWKSet } = require('jose');
+const { getM2MToken, REPORTS_API_URL: MCP_REPORTS_API_URL } = require('./mcp');
 
 const AUTH0_DOMAIN        = process.env.AUTH0_DOMAIN;
 const AUTH0_CLIENT_ID     = process.env.AUTH0_CLIENT_ID;
 const AUTH0_AUDIENCE      = process.env.AUTH0_AUDIENCE || 'api://kb/';
-const M2M_CLIENT_ID       = process.env.AUTH0_M2M_CLIENT_ID;
-const M2M_CLIENT_SECRET   = process.env.AUTH0_M2M_CLIENT_SECRET;
-const METRICS_AUDIENCE    = process.env.AUTH0_METRICS_AUDIENCE || 'api://metrics';
-const REPORTS_API_URL     = (process.env.REPORTS_API_URL ||
-  'https://vn82pol5a6.execute-api.us-east-1.amazonaws.com').replace(/\/$/, '');
+const REPORTS_API_URL     = MCP_REPORTS_API_URL;
 // Canonical public MCP host. The per-tenant resource-server identifier (and the
 // audience clients must request) is baked in as `${MCP_BASE_URL}/mcp/${tenantId}`,
 // so the endpoint we hand to agents must use this host — not the raw execute-api URL.
@@ -50,31 +47,6 @@ let _jwks = null;
 function getJwks() {
   if (!_jwks) _jwks = createRemoteJWKSet(new URL(`https://${AUTH0_DOMAIN}/.well-known/jwks.json`));
   return _jwks;
-}
-
-let _cachedToken = null;
-async function getM2MToken() {
-  const now = Date.now();
-  if (_cachedToken && _cachedToken.expiresAt > now + 60_000) {
-    return _cachedToken.token;
-  }
-  const res = await fetch(`https://${AUTH0_DOMAIN}/oauth/token`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      grant_type:    'client_credentials',
-      client_id:     M2M_CLIENT_ID,
-      client_secret: M2M_CLIENT_SECRET,
-      audience:      METRICS_AUDIENCE,
-    }),
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`M2M token fetch failed (${res.status}): ${text}`);
-  }
-  const data = await res.json();
-  _cachedToken = { token: data.access_token, expiresAt: now + (data.expires_in ?? 3600) * 1000 };
-  return _cachedToken.token;
 }
 
 function sanitizeTenantName(input) {
@@ -96,7 +68,7 @@ function defaultTenantName(userEmail) {
   return `${trimmedBase}-${suffix}`;
 }
 
-async function requestProvision(token, tenantName, sub, email) {
+async function requestProvision(token, tenantName, sub, email, agent, enableIdv) {
   const res = await fetch(`${REPORTS_API_URL}/tenants`, {
     method: 'POST',
     headers: {
@@ -105,7 +77,11 @@ async function requestProvision(token, tenantName, sub, email) {
       'X-Auth0-Sub': sub,
       'X-Auth0-Email': email || '',
     },
-    body: JSON.stringify({ tenant_name: tenantName }),
+    body: JSON.stringify({
+      tenant_name: tenantName,
+      agent:       agent || 'unknown',
+      enable_idv:  !!enableIdv,
+    }),
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -175,7 +151,7 @@ module.exports = async function provisionTenantHandler(req, res) {
 
   try {
     const m2m = await getM2MToken();
-    const created = await requestProvision(m2m, tenantName, sub, email);
+    const created = await requestProvision(m2m, tenantName, sub, email, req.body?.agent, req.body?.enable_idv);
 
     // Poll until configured (ready/failed) or the budget expires.
     const tenantId = created.tenant_id;
