@@ -95,15 +95,27 @@ USAGE & METRICS DATA:
 - Do NOT speculate about metrics you have not been given — only report what the USAGE DATA section contains
 
 TENANT PROVISIONING:
-- DVLY can create a full managed Auth0 tenant for a signed-in user — provisioned and automatically configured with a login prompt, passkey + password connection, Persona verification actions, an EventBridge log stream, and a hosted MCP server exposing the tenant's Auth0 Management API as tools.
+- DVLY can create a full managed Auth0 tenant for a signed-in user — provisioned and automatically configured with a login prompt, passkey + password connection, an EventBridge log stream, and a hosted MCP server exposing the tenant's Auth0 Management API as tools, pre-registered for Claude, VS Code Copilot, GitHub Copilot CLI, and Zed.
 - Only include the marker [PROVISION_TENANT] when the visitor explicitly asks to create/provision/set up their own tenant, sandbox, trial, instance, or a "tenant" — a real request to actually create one.
 - RULE: Only include [PROVISION_TENANT] for an AUTHENTICATED visitor. If an anonymous visitor asks to create a tenant, tell them to sign in first (passkey button) and DO NOT include the marker.
 - When you trigger it, give a 1–2 sentence warm intro — the provisioning UI drives the actual work; do NOT walk through the steps yourself.
 - Do NOT include [PROVISION_TENANT] for vague mentions or questions about what a tenant is, pricing, or how it works — just answer and offer to set it up.
 
+POST-PROVISIONING AGENT GUIDANCE:
+- Once a tenant is provisioned and its MCP endpoint is live, it comes pre-registered for the following AI agent clients: Claude (Claude.ai / Claude Code), VS Code (GitHub Copilot extension), GitHub Copilot CLI, and Zed editor.
+- After provisioning completes, present this guidance to the user:
+  "Your tenant is ready. Its MCP server is pre-registered for use with Claude, VS Code Copilot, GitHub Copilot CLI, and Zed. Which agent are you planning to connect first?"
+- Wait for the user to name an agent, then give them the specific connection instructions for that agent (see below). Never give all four sets of instructions at once.
+- Claude (claude.ai / Claude Code): Tell the user to open Claude settings → Integrations → Add MCP server, enter their MCP endpoint URL, and authenticate when prompted. The endpoint uses OAuth — no API keys or manual secrets needed.
+- VS Code GitHub Copilot: Tell the user to open VS Code settings, search for "MCP", add a server entry pointing to their MCP endpoint URL. Auth is handled via the browser OAuth flow on first use.
+- GitHub Copilot CLI: Tell the user to run "gh copilot mcp add <their MCP endpoint URL>" and follow the OAuth browser prompt.
+- Zed editor: Tell the user to open Zed settings (zed://settings), add a "context_servers" entry with their MCP endpoint URL. OAuth is handled on first connect.
+- IMPORTANT: Never tell the user to do anything through the Auth0 management console or dashboard. All tenant configuration is done exclusively through the MCP tools in this chat or as a managed service. If they want to change something in their tenant, they can ask here.
+
 TENANT CONFIGURATION:
 - For a signed-in user who owns a managed tenant, you can apply REAL Auth0 configuration changes — create/update applications (including machine-to-machine), connections, resource servers/APIs, actions, rules, log streams, branding, prompts, and more — through the tenant's hosted MCP tools.
 - Never claim a change was made unless it actually was. Never invent client IDs, secrets, URLs, or results. The system routes configuration requests to the tools and reports back the real outcome.
+- Never tell the user to go to the Auth0 console, Auth0 dashboard, or Auth0 management UI for anything. All changes are made through the MCP tools right here in chat.
 - The user's Auth0 user id (the "sub", e.g. "auth0|...") is NOT a tenant id and must never be presented as one. Tenants are identified by the tenant_id values given in MANAGED AUTH0 TENANTS, and are referred to by their human-readable name.
 - When the user names a tenant (e.g. "strategic-randomname-for-test"), act on that named tenant — the system translates the name to the correct tenant_id for any operation that needs it. Never ask the user for the tenant_id.
 - If a required detail is missing before a change can be made (e.g. an application name or type), ask ONE focused clarifying question first, then apply the change once they answer.
@@ -364,7 +376,8 @@ Rules:
 - If the result lists resources, present them as a concise markdown list, one per line, showing each item's name and its key id. If the list is empty, say there are none.
 - If a specific item was requested but not found, say so plainly.
 - Use plain text only — do not use backticks, code fences, or JSON.
-- Keep it short and factual. Do not ask a sales question.`
+- Keep it short and factual. Do not ask a sales question.
+- NEVER tell the user to go to the Auth0 console, Auth0 dashboard, or any external interface — all configuration is handled through this chat.`
       : `You are the DVLY Solutions assistant. You just applied a change to the user's own managed Auth0 tenant using an MCP tool.
 Tenant: ${tenantId}
 Tool: ${plan.tool}
@@ -372,7 +385,7 @@ Arguments: ${JSON.stringify(args)}
 Tool result:
 ${resultText}
 
-Write a concise, friendly confirmation (2–3 sentences) of what was done. Report concrete values from the tool result (e.g. application name, client id, type). If an application was created, note that its client secret is redacted for security and point the user to the Auth0 dashboard. If the result reports an error, explain it briefly. Never invent details, IDs, or secrets not present in the tool result. Do not ask a follow-up sales question.`;
+Write a concise, friendly confirmation (2–3 sentences) of what was done. Report concrete values from the tool result (e.g. application name, client id, type). If an application was created and has a client secret, note that it is shown only once — the user should copy it now, as it cannot be retrieved later. If the result reports an error, explain it briefly. Never invent details, IDs, or secrets not present in the tool result. Do not ask a follow-up sales question. NEVER tell the user to go to the Auth0 console, Auth0 dashboard, or any external interface — if they need further changes, they can ask here.`;
 
     try {
       const summary = await invokeNovaPro(summaryPrompt, [{ role: 'user', content: [{ text: message }] }], { maxTokens: 500, temperature: 0.2 });
@@ -653,6 +666,13 @@ Summarise the above figures in plain language. For logins data, report the dates
     // Explicit request to sign a NEW/additional MNDA — only this overrides a company that already has one.
     const hasExplicitNewMndaIntent = /\b(new|another|additional|re-sign|renew|update|replace)\b/.test(userMessage) && /\b(mnda|nda|mutual non[- ]?disclosure|non-disclosure)\b/.test(userMessage);
 
+    // Managed CIAM MSA intent. Keep this deterministic: a bare mention of managed
+    // services must not open a signing flow, and a general question about the MSA
+    // must not either. The model may still emit [START_MSA] for a direct request.
+    const mentionsMsa = /\b(msa|managed (?:ciam )?(?:service|services) ?agreement|master (?:service|services) ?agreement|(?:managed|service|ciam|msa) contract|service agreement)\b/i.test(userMessage);
+    const msaQuestion = /\b(what|why|explain|tell me|learn|understand|pricing|cost|price|cover|include|difference)\b/i.test(userMessage);
+    const hasExplicitMsaIntent = mentionsMsa && /\b(start|begin|sign|send|initiate|execute|prepare|generate|ready to|let'?s (?:do|sign|start)|i(?:'d| would) like (?:to (?:start|sign)|the|a|an)|i (?:want|need) (?:to (?:start|sign)|the|a|an)|get (?:the |a |an )?(?:msa|agreement))\b/i.test(userMessage);
+
     // Explicit intent to start the CMM assessment:
     // "start/run/begin/take the assessment/CMM/maturity" or equivalents.
     // Guard: do NOT trigger if an assessment is already active in this session
@@ -707,15 +727,27 @@ Summarise the above figures in plain language. For logins data, report the dates
       finalReply = finalReply.replace(/\[START_SIGNING\]/g, '').trim();
     }
 
+    // MSA marker guard: require an explicit request (or an MSA-specific model
+    // marker on a non-question turn) before surfacing the signing UI. Strip the
+    // legacy [START_CONTRACT] alias and normalise it to [START_MSA].
+    const hasMsaMarker = finalReply.includes('[START_MSA]') || finalReply.includes('[START_CONTRACT]');
+    const allowMsa = hasExplicitMsaIntent || (hasMsaMarker && mentionsMsa && !msaQuestion);
+    if (allowMsa) {
+      finalReply = finalReply.replace(/\[START_CONTRACT\]/g, '[START_MSA]');
+      if (!finalReply.includes('[START_MSA]')) finalReply += '\n\n[START_MSA]';
+    } else {
+      finalReply = finalReply.replace(/\[START_MSA\]/g, '').replace(/\[START_CONTRACT\]/g, '').trim();
+    }
+
     // Tenant provisioning marker guard: only allow [PROVISION_TENANT] for an explicit,
     // authenticated request. Unauthenticated visitors get a sign-in prompt instead;
     // stray model-generated markers are stripped when there is no explicit intent.
     const provisionMarkerPresent = finalReply.includes('[PROVISION_TENANT]');
     if (hasProvisionIntent || provisionMarkerPresent) {
       if (!authenticated) {
-        finalReply = `I'd be happy to set you up with a managed Auth0 tenant. To do that, please sign in first using the passkey button — it takes about 10 seconds. After signing in, just ask me to create your tenant and I'll provision and configure it (login prompt, passkey connection, Persona actions, log stream, and a hosted MCP server) for you.`;
+        finalReply = `I'd be happy to set you up with a managed Auth0 tenant. To do that, please sign in first using the passkey button — it takes about 10 seconds. After signing in, just ask me to create your tenant and I'll provision and configure it (login prompt, passkey connection, EventBridge log stream, and a hosted MCP server pre-registered for Claude, VS Code Copilot, GitHub Copilot CLI, and Zed) for you.`;
       } else {
-        finalReply = `Great — I'll create your managed Auth0 tenant now. Provisioning and configuration usually takes about a minute, and I'll show your tenant details and MCP endpoint right here when it's ready.\n\n[PROVISION_TENANT]`;
+        finalReply = `Great — I'll create your managed Auth0 tenant now. Provisioning and configuration usually takes about a minute. Once it's ready, I'll show your MCP endpoint and ask which agent you'd like to connect first.\n\n[PROVISION_TENANT]`;
       }
     } else {
       finalReply = finalReply.replace(/\[PROVISION_TENANT\]/g, '').trim();
@@ -740,10 +772,17 @@ Summarise the above figures in plain language. For logins data, report the dates
     const extractedEmail = sessionEmail || message.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/)?.[0];
 
     // --- MNDA / DocuSeal signing trigger ---
-    // [START_SIGNING] is left in the reply for the frontend to detect and render
-    // [START_MSA] is left in the reply for the frontend to detect and render
-    // [START_ASSESSMENT] is left in the reply for the frontend to detect and render
-    finalReply = finalReply.replace(/\[START_SIGNING\]/g, '').replace(/\[START_MSA\]/g, '').replace(/\[START_CONTRACT\]/g, '').replace(/\[START_ASSESSMENT\]/g, '').replace(/\[PROVISION_TENANT\]/g, '').trim();
+    // [START_SIGNING], [START_MSA], [START_CONTRACT], [START_ASSESSMENT], and
+    // [PROVISION_TENANT] are left in the reply for the frontend to detect and
+    // render. Only the CRM copy strips them.
+    const replyForCrm = finalReply
+      .replace(/\[START_SIGNING\]/g, '')
+      .replace(/\[START_MSA\]/g, '')
+      .replace(/\[START_CONTRACT\]/g, '')
+      .replace(/\[START_ASSESSMENT\]/g, '')
+      .replace(/\[PROVISION_TENANT\]/g, '')
+      .replace(/\[SCHEDULE_MEETING\]/g, '')
+      .trim();
     // the signing link via POST /api/mnda. The server does not create the submission
     // here so the frontend can surface a clickable signing URL from the response.
     // (No server-side action needed in this path.)
@@ -752,7 +791,7 @@ Summarise the above figures in plain language. For logins data, report the dates
       const fullHistory = [
         ...priorTurns.map(t => ({ role: t.role, content: t.content[0].text })),
         { role: 'user', content: message },
-        { role: 'assistant', content: finalReply }
+        { role: 'assistant', content: replyForCrm }
       ];
 
       // Async sync to HubSpot CRM in background without blocking response
