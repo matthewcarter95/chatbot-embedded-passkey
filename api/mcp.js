@@ -10,38 +10,75 @@
  *  - The route is protected by the shared Auth0 Lambda authorizer, which needs a
  *    token with aud `api://metrics` + scope `view:usage`. The chat user's own
  *    token is aud `api://kb/`, so we mint an M2M token here instead.
+ *  - Authentication uses private_key_jwt (RS256). The private key PEM is stored
+ *    in AWS SSM Parameter Store (SecureString) and fetched once at cold start.
+ *    No client secret is used or stored in the Lambda environment.
  *  - The MCP server authorises per-tenant ownership on the caller's Auth0 `sub`.
  *    Our M2M `sub` is a configured trusted proxy, so we pass the real end-user's
  *    identity via X-Auth0-Sub / X-Auth0-Email and the server attributes the call
  *    to them (see mcp-tenant/index.ts).
  */
 
+const { SSMClient, GetParameterCommand } = require('@aws-sdk/client-ssm');
+const { SignJWT, importPKCS8 } = require('jose');
+
 const MCP_PROTOCOL_VERSION = '2025-06-18';
 
-const AUTH0_DOMAIN      = process.env.AUTH0_DOMAIN;
-const M2M_CLIENT_ID     = process.env.AUTH0_M2M_CLIENT_ID;
-const M2M_CLIENT_SECRET = process.env.AUTH0_M2M_CLIENT_SECRET;
-const METRICS_AUDIENCE  = process.env.AUTH0_METRICS_AUDIENCE || 'api://metrics';
-const REPORTS_API_URL   = (process.env.REPORTS_API_URL ||
+const AUTH0_DOMAIN     = process.env.AUTH0_DOMAIN;
+const M2M_CLIENT_ID    = process.env.AUTH0_M2M_CLIENT_ID;
+const METRICS_AUDIENCE = process.env.AUTH0_METRICS_AUDIENCE || 'api://metrics';
+const REPORTS_API_URL  = (process.env.REPORTS_API_URL ||
   'https://vn82pol5a6.execute-api.us-east-1.amazonaws.com').replace(/\/$/, '');
+const SSM_KEY_NAME     = process.env.M2M_PRIVATE_KEY_SSM_NAME || '/dvly/chatbot/m2m-private-key';
+
+// Private key is loaded once per Lambda container and held in memory.
+let _privateKey = null;
+async function getPrivateKey() {
+  if (_privateKey) return _privateKey;
+  const ssm = new SSMClient({ region: process.env.AWS_REGION || 'us-east-1' });
+  const { Parameter } = await ssm.send(new GetParameterCommand({
+    Name: SSM_KEY_NAME,
+    WithDecryption: true,
+  }));
+  _privateKey = await importPKCS8(Parameter.Value, 'RS256');
+  return _privateKey;
+}
 
 let _cachedToken = null;
 async function getM2MToken() {
-  const now = Date.now();
-  if (_cachedToken && _cachedToken.expiresAt > now + 60_000) return _cachedToken.token;
+  if (_cachedToken && _cachedToken.expiresAt > Date.now() + 60_000) return _cachedToken.token;
+
+  const privateKey = await getPrivateKey();
+  const now = Math.floor(Date.now() / 1000);
+
+  // Build a short-lived client_assertion JWT (RFC 7523 / private_key_jwt)
+  const clientAssertion = await new SignJWT({})
+    .setProtectedHeader({ alg: 'RS256' })
+    .setIssuer(M2M_CLIENT_ID)
+    .setSubject(M2M_CLIENT_ID)
+    .setAudience(`https://${AUTH0_DOMAIN}/`)
+    .setIssuedAt(now)
+    .setExpirationTime('2m')
+    .setJti(crypto.randomUUID())
+    .sign(privateKey);
+
   const res = await fetch(`https://${AUTH0_DOMAIN}/oauth/token`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      grant_type:    'client_credentials',
-      client_id:     M2M_CLIENT_ID,
-      client_secret: M2M_CLIENT_SECRET,
-      audience:      METRICS_AUDIENCE,
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type:            'client_credentials',
+      client_id:             M2M_CLIENT_ID,
+      client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
+      client_assertion:      clientAssertion,
+      audience:              METRICS_AUDIENCE,
     }),
   });
-  if (!res.ok) throw new Error(`M2M token fetch failed (${res.status})`);
+  if (!res.ok) throw new Error(`M2M token fetch failed (${res.status}): ${await res.text()}`);
   const data = await res.json();
-  _cachedToken = { token: data.access_token, expiresAt: now + (data.expires_in ?? 3600) * 1000 };
+  _cachedToken = {
+    token:     data.access_token,
+    expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
+  };
   return _cachedToken.token;
 }
 

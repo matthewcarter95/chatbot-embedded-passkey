@@ -20,7 +20,7 @@ const DOCUSEAL_API_TOKEN = process.env.DOCUSEAL_API_TOKEN || '';
 // Each env var names the current template version for that document type.
 const DOCUMENT_TEMPLATES = {
   MNDA: process.env.MNDA_TEMPLATE_VERSION,
-  MANAGED_CIAM_MSA: process.env.MANAGED_CIAM_MSA_TEMPLATE_ID || process.env.MANAGED_CIAM_MSA_TEMPLATE_VERSION || 'tpl_managed_ciam_msa'
+  MANAGED_CIAM_MSA: process.env.MANAGED_CIAM_MSA_TEMPLATE_ID || process.env.MANAGED_CIAM_MSA_TEMPLATE_VERSION
 };
 
 /**
@@ -108,6 +108,7 @@ async function createSubmission(opts = {}) {
     {
       headers: {
         'X-Auth-Token': DOCUSEAL_API_TOKEN,
+        'Authorization': `Bearer ${DOCUSEAL_API_TOKEN}`,
         'Content-Type': 'application/json'
       }
     }
@@ -130,7 +131,7 @@ module.exports = async function docusealHandler(req, res) {
     let submissionOpts = { documentType, templateId, clientEmail: email, clientName: name, send_email };
     if (Array.isArray(submitters)) {
       submissionOpts.submitters = submitters;
-    } else if (Array.isArray(fields) && (documentType === 'MANAGED_CIAM_MSA' || templateId === 'tpl_managed_ciam_msa')) {
+    } else if (Array.isArray(fields) && documentType === 'MANAGED_CIAM_MSA') {
       submissionOpts.submitters = [
         {
           role: 'Client',

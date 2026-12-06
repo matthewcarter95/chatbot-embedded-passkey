@@ -17,6 +17,9 @@ const REQUIRED_SCOPES = [
   'crm.objects.leads.write',
   'crm.objects.leads.read',
   'crm.objects.deals.write',
+  'crm.objects.deals.read',
+  'crm.objects.companies.write',
+  'crm.objects.companies.read',
   'crm.objects.notes.write',
   'crm.schemas.contacts.read'
 ].join(' ');

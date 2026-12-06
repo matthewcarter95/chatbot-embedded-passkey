@@ -19,45 +19,11 @@
  *   /reports/active-users   – distinct active users over 7d and 30d windows
  */
 
-const AUTH0_DOMAIN      = process.env.AUTH0_DOMAIN;
-const M2M_CLIENT_ID     = process.env.AUTH0_M2M_CLIENT_ID;
-const M2M_CLIENT_SECRET = process.env.AUTH0_M2M_CLIENT_SECRET;
-const METRICS_AUDIENCE  = process.env.AUTH0_METRICS_AUDIENCE || 'api://metrics';
-const REPORTS_API_URL   = (process.env.REPORTS_API_URL ||
-  'https://vn82pol5a6.execute-api.us-east-1.amazonaws.com').replace(/\/$/, '');
+const { getM2MToken, REPORTS_API_URL: MCP_REPORTS_API_URL } = require('./mcp');
 
-// In-process token cache
-let _cachedToken = null;
+const REPORTS_API_URL   = MCP_REPORTS_API_URL;
 
-async function getM2MToken() {
-  const now = Date.now();
-  if (_cachedToken && _cachedToken.expiresAt > now + 60_000) {
-    return _cachedToken.token;
-  }
-
-  const res = await fetch(`https://${AUTH0_DOMAIN}/oauth/token`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      grant_type:    'client_credentials',
-      client_id:     M2M_CLIENT_ID,
-      client_secret: M2M_CLIENT_SECRET,
-      audience:      METRICS_AUDIENCE,
-    }),
-  });
-
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`M2M token fetch failed (${res.status}): ${text}`);
-  }
-
-  const data = await res.json();
-  _cachedToken = {
-    token:     data.access_token,
-    expiresAt: now + (data.expires_in ?? 3600) * 1000,
-  };
-  return _cachedToken.token;
-}
+// In-process token cache is managed by mcp.js — no local cache needed here.
 
 async function fetchReport(token, reportPath, tenantId, days = 30, user = null) {
   const url = new URL(`${REPORTS_API_URL}/reports/${reportPath}`);

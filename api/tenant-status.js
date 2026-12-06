@@ -14,14 +14,11 @@
  */
 
 const { jwtVerify, createRemoteJWKSet } = require('jose');
+const { getM2MToken, REPORTS_API_URL: MCP_REPORTS_API_URL } = require('./mcp');
 
 const AUTH0_DOMAIN      = process.env.AUTH0_DOMAIN;
 const AUTH0_AUDIENCE    = process.env.AUTH0_AUDIENCE || 'api://kb/';
-const M2M_CLIENT_ID     = process.env.AUTH0_M2M_CLIENT_ID;
-const M2M_CLIENT_SECRET = process.env.AUTH0_M2M_CLIENT_SECRET;
-const METRICS_AUDIENCE  = process.env.AUTH0_METRICS_AUDIENCE || 'api://metrics';
-const REPORTS_API_URL   = (process.env.REPORTS_API_URL ||
-  'https://vn82pol5a6.execute-api.us-east-1.amazonaws.com').replace(/\/$/, '');
+const REPORTS_API_URL   = MCP_REPORTS_API_URL;
 // Canonical public MCP host (see provision-tenant.js). The endpoint reported to
 // agents must use this host, which matches the per-tenant resource-server audience.
 const MCP_BASE_URL      = (process.env.MCP_BASE_URL ||
@@ -31,26 +28,6 @@ let _jwks = null;
 function getJwks() {
   if (!_jwks) _jwks = createRemoteJWKSet(new URL(`https://${AUTH0_DOMAIN}/.well-known/jwks.json`));
   return _jwks;
-}
-
-let _cachedToken = null;
-async function getM2MToken() {
-  const now = Date.now();
-  if (_cachedToken && _cachedToken.expiresAt > now + 60_000) return _cachedToken.token;
-  const res = await fetch(`https://${AUTH0_DOMAIN}/oauth/token`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      grant_type: 'client_credentials',
-      client_id: M2M_CLIENT_ID,
-      client_secret: M2M_CLIENT_SECRET,
-      audience: METRICS_AUDIENCE,
-    }),
-  });
-  if (!res.ok) throw new Error(`M2M token fetch failed (${res.status})`);
-  const data = await res.json();
-  _cachedToken = { token: data.access_token, expiresAt: now + (data.expires_in ?? 3600) * 1000 };
-  return _cachedToken.token;
 }
 
 module.exports = async function tenantStatusHandler(req, res) {

@@ -4,8 +4,9 @@
  * DVLY Solutions — DocuSeal Webhook Handler
  *
  * Standalone Lambda that receives DocuSeal webhook notifications
- * (form.completed / submission.completed) and updates the client's
- * HubSpot contact record with their signed MNDA details.
+ * (form.completed / submission.completed) and updates HubSpot:
+ *   - MNDA  -> contact + company MNDA fields
+ *   - MSA   -> associated deal + company MSA fields, with the signed document
  *
  * Invoked via API Gateway HTTP API (AWS_PROXY integration).
  */
@@ -14,7 +15,19 @@ const crypto = require('crypto');
 const axios = require('axios');
 
 const HUBSPOT_ACCESS_TOKEN = process.env.HUBSPOT_ACCESS_TOKEN || '';
+// Deal operations may use a separate private-app token when the main webhook
+// token only has contact/company/note scopes. Falls back to the main token.
+const HUBSPOT_DEALS_ACCESS_TOKEN = process.env.HUBSPOT_DEALS_ACCESS_TOKEN || HUBSPOT_ACCESS_TOKEN;
 const DOCUSEAL_WEBHOOK_SECRET = process.env.DOCUSEAL_WEBHOOK_SECRET || '';
+const MSA_TEMPLATE_ID =
+  process.env.MANAGED_CIAM_MSA_TEMPLATE_ID ||
+  process.env.MANAGED_CIAM_MSA_TEMPLATE_VERSION ||
+  '';
+const MNDA_TEMPLATE_ID =
+  process.env.MNDA_TEMPLATE_VERSION ||
+  process.env.DOCUSEAL_MNDA_TEMPLATE_ID ||
+  '';
+const MSA_SIGNED_STAGE = process.env.HUBSPOT_MSA_SIGNED_STAGE || 'closedwon';
 
 // ---------------------------------------------------------------------------
 // Webhook signature verification (DocuSeal HMAC-SHA256)
@@ -308,6 +321,396 @@ async function createCompanyNote(companyId, noteHtml) {
 }
 
 
+// ---------------------------------------------------------------------------
+// HubSpot Deal helpers (Managed CIAM MSA)
+// ---------------------------------------------------------------------------
+function isMissingPropertyError(err) {
+  const data = err.response?.data;
+  const text = typeof data === 'string' ? data : JSON.stringify(data || {});
+  return /PROPERTY_DOESNT_EXIST|No property named|does not exist/i.test(text);
+}
+
+async function getDeal(dealId) {
+  const res = await axios.get(
+    `https://api.hubapi.com/crm/v3/objects/deals/${dealId}?properties=dealname,dealstage,pipeline,createdate`,
+    { headers: { Authorization: `Bearer ${HUBSPOT_DEALS_ACCESS_TOKEN}` } }
+  );
+  return res.data;
+}
+
+async function updateDeal(dealId, properties) {
+  const res = await axios.patch(
+    `https://api.hubapi.com/crm/v3/objects/deals/${dealId}`,
+    { properties },
+    {
+      headers: {
+        Authorization: `Bearer ${HUBSPOT_DEALS_ACCESS_TOKEN}`,
+        'Content-Type': 'application/json'
+      }
+    }
+  );
+  return res.data;
+}
+
+async function updateDealProperties(dealId, properties) {
+  try {
+    return await updateDeal(dealId, properties);
+  } catch (err) {
+    if (isMissingPropertyError(err)) {
+      console.warn(
+        'MSA tracking properties are not configured in HubSpot yet; skipping:',
+        Object.keys(properties).join(', ')
+      );
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function createDealNote(dealId, noteHtml) {
+  const res = await axios.post(
+    'https://api.hubapi.com/crm/v3/objects/notes',
+    {
+      properties: {
+        hs_timestamp: new Date().toISOString(),
+        hs_note_body: noteHtml
+      },
+      associations: [
+        {
+          to: { id: String(dealId) },
+          types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 214 }] // Note to Deal
+        }
+      ]
+    },
+    {
+      headers: {
+        Authorization: `Bearer ${HUBSPOT_DEALS_ACCESS_TOKEN}`,
+        'Content-Type': 'application/json'
+      }
+    }
+  );
+  return res.data;
+}
+
+async function findMsaDeal({ submissionId, contactId }) {
+  // Preferred lookup: the DocuSeal submission id stored on the deal at send time.
+  if (submissionId) {
+    try {
+      const res = await axios.post(
+        'https://api.hubapi.com/crm/v3/objects/deals/search',
+        {
+          filterGroups: [
+            {
+              filters: [
+                {
+                  propertyName: 'msa_docuseal_submission_id',
+                  operator: 'EQ',
+                  value: String(submissionId)
+                }
+              ]
+            }
+          ],
+          properties: ['dealname', 'dealstage', 'pipeline', 'createdate'],
+          limit: 5
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${HUBSPOT_DEALS_ACCESS_TOKEN}`,
+            'Content-Type': 'application/json'
+          }
+        }
+      );
+      if (res.data?.results?.length) return res.data.results[0];
+    } catch (err) {
+      if (!isMissingPropertyError(err)) {
+        console.warn('MSA deal lookup by submission id failed:', err.response?.data?.message || err.message);
+      }
+    }
+  }
+
+  if (!contactId) return null;
+
+  // Fallback: find the contact's MSA deal among its associated deals.
+  try {
+    const assoc = await axios.get(
+      `https://api.hubapi.com/crm/v3/objects/contacts/${contactId}/associations/deals`,
+      { headers: { Authorization: `Bearer ${HUBSPOT_DEALS_ACCESS_TOKEN}` } }
+    );
+    const ids = (assoc.data?.results || []).map(r => r.id).filter(Boolean);
+    if (!ids.length) return null;
+
+    const deals = [];
+    for (const id of ids) {
+      try {
+        deals.push(await getDeal(id));
+      } catch (e) {
+        console.warn(`Failed to fetch deal ${id}:`, e.response?.data?.message || e.message);
+      }
+    }
+    if (!deals.length) return null;
+
+    deals.sort((a, b) => {
+      const aDate = new Date(a.properties?.createdate || a.createdAt || 0).getTime();
+      const bDate = new Date(b.properties?.createdate || b.createdAt || 0).getTime();
+      return bDate - aDate;
+    });
+    return (
+      deals.find(d => /managed\s*(ciam\s*)?(service|services)?\s*agreement|\bmsa\b/i.test(d.properties?.dealname || '')) ||
+      deals[0]
+    );
+  } catch (err) {
+    console.warn('MSA deal lookup by contact failed:', err.response?.data?.message || err.message);
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DocuSeal MSA detection
+// ---------------------------------------------------------------------------
+function collectTemplateMeta(payload, data) {
+  const ids = [
+    data.template_id,
+    data.template?.id,
+    data.submission?.template_id,
+    data.submission?.template?.id,
+    data.document?.template_id,
+    data.document?.template?.id,
+    payload.template_id,
+    payload.template?.id
+  ].filter(v => v !== undefined && v !== null && v !== '');
+  const names = [
+    data.template?.name,
+    data.submission?.template?.name,
+    data.document?.template?.name,
+    payload.template?.name
+  ].filter(Boolean);
+  return { ids, names };
+}
+
+function isMsaCompletion({ payload, data, values, source }) {
+  const { ids, names } = collectTemplateMeta(payload, data);
+
+  if (MSA_TEMPLATE_ID && ids.some(id => String(id) === String(MSA_TEMPLATE_ID))) {
+    return true;
+  }
+  if (MNDA_TEMPLATE_ID && ids.some(id => String(id) === String(MNDA_TEMPLATE_ID))) {
+    return false;
+  }
+
+  const MSA_NAME = /managed\s*(ciam\s*)?(service|services)?\s*agreement|\bmsa\b/i;
+  if (names.some(name => MSA_NAME.test(String(name)))) return true;
+
+  const documentNames = [
+    ...(Array.isArray(source.documents) ? source.documents.map(d => d?.name) : []),
+    ...(Array.isArray(data.documents) ? data.documents.map(d => d?.name) : [])
+  ].filter(Boolean);
+  if (documentNames.some(name => MSA_NAME.test(String(name)))) return true;
+
+  // The Managed CIAM MSA template uses these signer fields; the MNDA uses
+  // ClientName / ClientTitle / ClientCompany instead.
+  if (
+    values &&
+    (values.SignerPrintedName ||
+      values.ClientSigningPartyTitle ||
+      values.SignerSignatureDate ||
+      values.SignerName)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function buildMsaNoteHtml({
+  signerName,
+  signerTitle,
+  clientCompany,
+  clientEmail,
+  signedDate,
+  signatureUrl,
+  documentName,
+  documentUrl,
+  submissionUrl,
+  submissionId
+}) {
+  let body = '<h3>✅ Managed CIAM MSA Signed (DocuSeal)</h3>';
+  body += '<ul>';
+  if (signerName) body += `<li><b>Signer:</b> ${escapeHtml(signerName)}</li>`;
+  if (signerTitle) body += `<li><b>Title:</b> ${escapeHtml(signerTitle)}</li>`;
+  if (clientCompany) body += `<li><b>Company:</b> ${escapeHtml(clientCompany)}</li>`;
+  if (clientEmail) body += `<li><b>Email:</b> ${escapeHtml(clientEmail)}</li>`;
+  if (signedDate) body += `<li><b>Signed date:</b> ${escapeHtml(signedDate)}</li>`;
+  if (submissionId) body += `<li><b>DocuSeal submission:</b> ${escapeHtml(String(submissionId))}</li>`;
+  if (signatureUrl) body += `<li><b>Signature:</b> <a href="${escapeHtml(signatureUrl)}" target="_blank">view</a></li>`;
+  if (documentUrl) {
+    body += `<li><b>Signed MSA:</b> <a href="${escapeHtml(documentUrl)}" target="_blank">${escapeHtml(documentName || 'download PDF')}</a></li>`;
+  }
+  if (submissionUrl) {
+    body += `<li><b>Submission:</b> <a href="${escapeHtml(submissionUrl)}" target="_blank">open</a></li>`;
+  }
+  body += '</ul>';
+  return body;
+}
+
+async function handleMsaCompleted({
+  email,
+  signerName,
+  signerTitle,
+  companyName,
+  signedDate,
+  signatureUrl,
+  submissionId,
+  document,
+  documentName,
+  submissionUrl
+}) {
+  const contact = await findContactByEmail(email);
+  let contactId;
+
+  let firstname;
+  let lastname;
+  if (signerName) {
+    const parts = String(signerName).trim().split(/\s+/);
+    firstname = parts[0];
+    lastname = parts.slice(1).join(' ') || undefined;
+  }
+
+  if (contact) {
+    contactId = contact.id;
+    const props = {};
+    if (firstname) props.firstname = firstname;
+    if (lastname) props.lastname = lastname;
+    if (signerTitle) props.jobtitle = signerTitle;
+    if (Object.keys(props).length) await updateContact(contactId, props);
+  } else {
+    const createRes = await axios.post(
+      'https://api.hubapi.com/crm/v3/objects/contacts',
+      {
+        properties: {
+          email,
+          ...(firstname ? { firstname } : {}),
+          ...(lastname ? { lastname } : {}),
+          ...(signerTitle ? { jobtitle: signerTitle } : {}),
+          hs_lead_status: 'OPEN',
+          lifecyclestage: 'lead',
+          acquisition_channel: 'DVLY Solutions Chatbot'
+        }
+      },
+      {
+        headers: {
+          Authorization: `Bearer ${HUBSPOT_ACCESS_TOKEN}`,
+          'Content-Type': 'application/json'
+        }
+      }
+    );
+    contactId = createRes.data.id;
+  }
+
+  const deal = await findMsaDeal({ submissionId, contactId });
+  let companyId = null;
+
+  const companyMatch = evaluateCompanyMatch(companyName, email);
+  const companyPropsEnabled = process.env.HUBSPOT_COMPANIES_ENABLED === 'true';
+  const buildCompany = companyPropsEnabled && companyMatch.matched && !!companyMatch.mndaName;
+
+  if (deal) {
+    try {
+      await updateDeal(deal.id, { dealstage: MSA_SIGNED_STAGE });
+    } catch (err) {
+      console.warn('Failed to move MSA deal to signed stage:', err.response?.data?.message || err.message);
+    }
+
+    const dealProps = {
+      msa_status: 'signed',
+      ...(signedDate ? { msa_signed_date: new Date(signedDate).getTime() } : {}),
+      ...(signatureUrl ? { msa_signed_by: signatureUrl } : {}),
+      ...(document?.url ? { msa_document_url: document.url } : {}),
+      ...(submissionId ? { msa_docuseal_submission_id: String(submissionId) } : {})
+    };
+    try {
+      await updateDealProperties(deal.id, dealProps);
+    } catch (err) {
+      console.warn('Failed to update signed MSA deal properties:', err.response?.data?.message || err.message);
+    }
+  } else {
+    console.warn(`MSA completed for ${email} but no associated HubSpot deal was found`);
+  }
+
+  if (buildCompany) {
+    const msaName = companyMatch.mndaName;
+    const domain = companyMatch.domain;
+    let company = await findCompanyByNameOrDomain(msaName, domain);
+    try {
+      if (company && !company.__unavailable) {
+        companyId = company.id;
+        const props = { msa_in_place: 'true' };
+        if (domain) props.domain = baseDomain(domain);
+        if (signedDate) props.msa_signed_date = new Date(signedDate).getTime();
+        try {
+          await updateCompany(companyId, props);
+        } catch (err) {
+          if (isMissingPropertyError(err)) {
+            console.warn('MSA company properties are not configured in HubSpot yet; skipping');
+          } else {
+            throw err;
+          }
+        }
+      } else if (!company) {
+        const created = await createCompany({ name: msaName, domain });
+        companyId = created.id;
+        try {
+          await updateCompany(companyId, {
+            msa_in_place: 'true',
+            ...(signedDate ? { msa_signed_date: new Date(signedDate).getTime() } : {})
+          });
+        } catch (err) {
+          if (!isMissingPropertyError(err)) throw err;
+        }
+      }
+    } catch (err) {
+      console.warn('MSA company update failed:', err.response?.data?.message || err.message);
+    }
+
+    if (companyId) {
+      await associateCompanyToContact(companyId, contactId).catch(
+        e => console.warn('Company-contact associate failed:', e.response?.data?.message || e.message)
+      );
+    }
+  }
+
+  const noteHtml = buildMsaNoteHtml({
+    signerName,
+    signerTitle,
+    clientCompany: companyMatch.mndaName || companyName,
+    clientEmail: email,
+    signedDate,
+    signatureUrl,
+    documentName: document?.name,
+    documentUrl: document?.url,
+    submissionUrl,
+    submissionId
+  });
+
+  await createNote(contactId, noteHtml).catch(e => console.error('Contact note error:', e.message));
+  if (deal) {
+    await createDealNote(deal.id, noteHtml).catch(e => console.error('Deal note error:', e.message));
+  }
+  if (companyId) {
+    await createCompanyNote(companyId, noteHtml).catch(e => console.error('Company note error:', e.message));
+  }
+
+  return {
+    statusCode: 200,
+    body: JSON.stringify({
+      ok: true,
+      documentType: 'MANAGED_CIAM_MSA',
+      contactId,
+      dealId: deal?.id || null,
+      companyId
+    })
+  };
+}
+
 function escapeHtml(str) {
   if (!str) return '';
   return String(str)
@@ -333,6 +736,50 @@ function extractValues(values) {
     }
   }
   return map;
+}
+
+// Pick the final, fully countersigned document. On submission.completed the
+// submission-level `documents` list contains the final PDF; individual
+// submitter documents are snapshots from when that party signed.
+function pickFinalDocument({ eventType, data, clientSubmitter }) {
+  const submissionDocs = Array.isArray(data?.documents)
+    ? data.documents.filter(d => d && d.url)
+    : [];
+
+  if (eventType === 'submission.completed') {
+    if (submissionDocs.length) return submissionDocs[0];
+
+    if (data?.combined_document_url) {
+      return {
+        name:
+          data?.template?.name ||
+          clientSubmitter?.documents?.[0]?.name ||
+          'Signed document',
+        url: data.combined_document_url
+      };
+    }
+
+    const submitters = Array.isArray(data?.submitters) ? data.submitters : [];
+    const provider = submitters.find(s => /dvly|provider/i.test(String(s.role || '')));
+    if (provider && Array.isArray(provider.documents) && provider.documents.length) {
+      return provider.documents[0];
+    }
+
+    const completedWithDocs = submitters.filter(
+      s => s.completed_at && Array.isArray(s.documents) && s.documents.length
+    );
+    if (completedWithDocs.length) {
+      const latest = completedWithDocs.reduce((a, b) =>
+        new Date(b.completed_at) > new Date(a.completed_at) ? b : a
+      );
+      return latest.documents[0];
+    }
+  }
+
+  if (clientSubmitter && Array.isArray(clientSubmitter.documents) && clientSubmitter.documents.length) {
+    return clientSubmitter.documents[0];
+  }
+  return submissionDocs[0] || null;
 }
 
 // ---------------------------------------------------------------------------
@@ -423,12 +870,9 @@ exports.handler = async (event) => {
     lastname = parts.slice(1).join(' ') || undefined;
   }
 
-  // MNDA document URL — prefer the signed submission document, fall back to submitter docs
-  let document = null;
-  const docList = (clientSubmitter && Array.isArray(clientSubmitter.documents) && clientSubmitter.documents.length)
-    ? clientSubmitter.documents
-    : (Array.isArray(data.documents) ? data.documents : []);
-  if (docList.length) document = docList[0];
+  // Final document URL — on submission.completed prefer the submission-level
+  // documents (fully countersigned), not the client's per-signer snapshot.
+  const document = pickFinalDocument({ eventType, data, clientSubmitter });
 
   // Submission URL — resolve across the various payload shapes
   const submissionUrl =
@@ -437,6 +881,86 @@ exports.handler = async (event) => {
     clientSubmitter?.submission_url ||
     (Array.isArray(data.submissions) ? data.submissions[0]?.url : null) ||
     null;
+
+  // ---- Managed CIAM MSA completion -----------------------------------------
+  // The same DocuSeal instance hosts both the MNDA and the Managed CIAM MSA.
+  // Detect the MSA by template ID/name or by its template-specific fields, and
+  // sync it to the associated HubSpot deal. Never mark the company's MNDA as signed
+  // from an MSA completion.
+  if (isMsaCompletion({ payload, data, values, source })) {
+    // The MSA requires both the client and DVLY to sign. A per-submitter
+    // form.completed event only means the client is done; wait for DocuSeal's
+    // submission.completed event before marking the deal as fully signed.
+    if (eventType !== 'submission.completed') {
+      console.log(`MSA client form completed for ${email}; waiting for all signers`);
+      return { statusCode: 200, body: JSON.stringify({ ok: true, ignored: 'msa-awaiting-all-signers' }) };
+    }
+
+    const submissionId =
+      data.submission_id ||
+      data.submission?.id ||
+      (eventType === 'submission.completed' ? data.id : null) ||
+      clientSubmitter?.submission_id ||
+      null;
+    const signerName =
+      values.SignerPrintedName ||
+      values.SignerName ||
+      clientName ||
+      source.name ||
+      email;
+    const signerTitle =
+      values.ClientSigningPartyTitle ||
+      values.ClientTitle ||
+      values.Title ||
+      null;
+    const companyName =
+      values.CompnayName ||
+      values.CompanyName ||
+      values.SignerName ||
+      values.ClientCompany ||
+      null;
+    const msaSignedDate =
+      values.SignerSignatureDate ||
+      values.ClientSignatureDate ||
+      values.SignatureDate ||
+      values.Date ||
+      new Date().toISOString().slice(0, 10);
+    const msaSignatureUrl =
+      values.SignerSignature ||
+      values.ClientSignature ||
+      values.Signature ||
+      null;
+    const msaEmail = values.ClientContactEmail || email;
+
+    try {
+      return await handleMsaCompleted({
+        email: msaEmail,
+        signerName,
+        signerTitle,
+        companyName,
+        signedDate: msaSignedDate,
+        signatureUrl: msaSignatureUrl,
+        submissionId,
+        document,
+        documentName: document?.name,
+        submissionUrl
+      });
+    } catch (err) {
+      console.error('HubSpot MSA update error:', err.response?.data || err.message);
+      return {
+        statusCode: 500,
+        body: JSON.stringify({ ok: false, error: 'Failed to update HubSpot MSA deal' })
+      };
+    }
+  }
+
+  // MNDA also requires the final countersigned submission. A per-submitter
+  // form.completed event only contains that signer's snapshot; wait for
+  // submission.completed so HubSpot links to the final document.
+  if (eventType !== 'submission.completed') {
+    console.log(`MNDA ${eventType} for ${email}; waiting for all signers`);
+    return { statusCode: 200, body: JSON.stringify({ ok: true, ignored: 'mnda-awaiting-all-signers' }) };
+  }
 
   // Evaluate the email-domain <-> MNDA-company firewall. We only build a HubSpot
   // Company object when the signer's email domain credibly matches the company named
