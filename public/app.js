@@ -201,6 +201,15 @@ window.sendMessage = async function sendMessage() {
       reply = reply.replace(/\[\[CHART:\{.*?\}\]\]/gs, '').trim();
     }
 
+    const tenantsMatch = reply.match(/\[\[TENANTS:(\[.*?\])\]\]/s);
+    let tenantsList = null;
+    if (tenantsMatch) {
+      try { tenantsList = JSON.parse(tenantsMatch[1]); }
+      catch (e) { console.warn('Bad TENANTS token', e); }
+      reply = reply.replace(/\[\[TENANTS:\[.*?\]\]\]/gs, '').trim();
+    }
+    if (!tenantsList && Array.isArray(data.tenants)) tenantsList = data.tenants;
+
     // Check for meeting scheduling trigger
     const hasMeetingTrigger = reply.includes('[SCHEDULE_MEETING]');
     reply = reply.replace(/\[SCHEDULE_MEETING\]/g, '').trim();
@@ -221,10 +230,12 @@ window.sendMessage = async function sendMessage() {
     // Check for managed-tenant provisioning trigger
     const hasProvisionIntent = reply.includes('[PROVISION_TENANT]');
     reply = reply.replace(/\[PROVISION_TENANT\]/g, '').trim();
+    const provisionOptions = data.provisionOptions || null;
 
     conversationHistory.push({ role: 'assistant', content: reply });
     appendMessage(reply, 'assistant');
     if (chartSpec) renderChart(chartSpec);
+    if (tenantsList) renderTenantTable(tenantsList);
 
     // Auto-open inline meeting scheduler when AI detects scheduling intent
     if (hasMeetingTrigger) {
@@ -248,7 +259,7 @@ window.sendMessage = async function sendMessage() {
 
     // Provision a managed Auth0 tenant for the signed-in user
     if (hasProvisionIntent) {
-      setTimeout(() => provisionTenant(message), 300);
+      setTimeout(() => provisionTenant(message, provisionOptions), 300);
     }
   } catch (err) {
     appendMessage('Sorry, something went wrong. Please try again.', 'assistant error');
@@ -361,12 +372,13 @@ function renderChart(spec) {
 // ---------------------------------------------------------------------------
 // Handles the [PROVISION_TENANT] marker: calls /api/provision-tenant with the
 // signed-in user's session, then surfaces the resulting tenant card.
-window.provisionTenant = async function provisionTenant(requestedText) {
+window.provisionTenant = async function provisionTenant(requestedText, provisionOptions) {
   if (!currentUser?.accessToken) {
     appendMessage('Please sign in first to create a tenant.', 'assistant error');
     return;
   }
-  const requestedName = extractTenantName(requestedText);
+  const opts = provisionOptions || {};
+  const requestedName = opts.tenant_name || extractTenantName(requestedText) || extractTenantNameFromHistory();
   appendMessage(
     requestedName
       ? `Creating your tenant "${requestedName}". Provisioning and configuration typically take about a minute...`
@@ -385,6 +397,8 @@ window.provisionTenant = async function provisionTenant(requestedText) {
         idToken: currentUser.idToken ?? null,
         email: currentUser.email ?? null,
         tenant_name: requestedName || null,
+        agent: opts.agent || null,
+        enable_idv: !!opts.enable_idv,
       }),
     });
     const data = await res.json();
@@ -435,11 +449,73 @@ function extractTenantName(text) {
   if (!text) return null;
   const quoted = text.match(/['"]([a-z0-9][a-z0-9 _-]{1,61})['"]/i);
   if (quoted) return quoted[1].trim();
-  const named = text.match(/\b(?:called|named|name it)\s+([a-z0-9][a-z0-9_-]{1,61})/i);
+  const named = text.match(/\b(?:called|named|name it|name is|tenant name is|tenant name)\s+([a-z0-9][a-z0-9_-]{1,61})/i);
   if (named) return named[1].trim();
-  const slug = text.match(/\b([a-z][a-z0-9]+(?:-[a-z0-9]+)+)\b/i);
-  if (slug && /\d/.test(slug[1])) return slug[1].trim();
+  const slug = text.match(/\b([a-z][a-z0-9]+(?:-[a-z0-9]+){1,})\b/i);
+  if (slug && slug[1].length >= 4) return slug[1].trim();
   return null;
+}
+
+function extractTenantNameFromHistory() {
+  const msgs = (conversationHistory || []).filter(m => m.role === 'user').map(m => m.content);
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const n = extractTenantName(msgs[i]);
+    if (n) return n;
+  }
+  return null;
+}
+
+function renderTenantTable(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return;
+  const box = document.getElementById('chatBox');
+  const wrap = document.createElement('div');
+  wrap.className = 'message assistant';
+  wrap.style.maxWidth = '100%';
+  wrap.style.width = '100%';
+  const card = document.createElement('div');
+  card.style.cssText = 'border:1px solid #cbd5e1;border-radius:10px;padding:10px 12px;background:#f8fafc;overflow-x:auto;max-width:100%;';
+  const table = document.createElement('table');
+  table.style.cssText = 'width:100%;border-collapse:collapse;font-size:12px;line-height:1.4;color:#334155;';
+  const thead = document.createElement('thead');
+  const hr = document.createElement('tr');
+  ['Tenant name','Domain / Status','MCP URL',''].forEach(h => {
+    const th = document.createElement('th');
+    th.textContent = h;
+    th.style.cssText = 'text-align:left;padding:6px 8px;border-bottom:1px solid #cbd5e1;color:#0b5394;font-weight:600;white-space:nowrap;';
+    hr.appendChild(th);
+  });
+  thead.appendChild(hr); table.appendChild(thead);
+  const tbody = document.createElement('tbody');
+  rows.forEach(t => {
+    const tr = document.createElement('tr');
+    const tdName = document.createElement('td');
+    tdName.style.cssText = 'padding:8px;vertical-align:top;border-bottom:1px solid #e2e8f0;';
+    const name = document.createElement('div'); name.style.fontWeight='600'; name.textContent = t.tenant_name || t.tenant_id || '(unnamed)';
+    const id = document.createElement('div'); id.style.cssText='color:#64748b;font-size:11px;word-break:break-all;'; id.textContent=t.tenant_id || '';
+    tdName.appendChild(name); tdName.appendChild(id);
+    const tdStatus = document.createElement('td');
+    tdStatus.style.cssText = 'padding:8px;vertical-align:top;border-bottom:1px solid #e2e8f0;';
+    const dom = document.createElement('div'); dom.textContent = t.domain || '';
+    const st = document.createElement('div'); st.style.cssText='color:#64748b;font-size:11px;'; st.textContent=t.status||'';
+    tdStatus.appendChild(dom); tdStatus.appendChild(st);
+    const tdUrl = document.createElement('td');
+    tdUrl.style.cssText = 'padding:8px;vertical-align:top;border-bottom:1px solid #e2e8f0;word-break:break-all;';
+    const code = document.createElement('code'); code.style.cssText='font-size:11px;'; code.textContent=t.mcp_endpoint||''; tdUrl.appendChild(code);
+    const tdBtn = document.createElement('td');
+    tdBtn.style.cssText = 'padding:8px;vertical-align:top;border-bottom:1px solid #e2e8f0;';
+    const btn = document.createElement('button'); btn.textContent='Copy'; btn.className='btn-sm';
+    btn.style.cssText='white-space:nowrap;padding:4px 10px;font-size:11px;';
+    btn.onclick = async () => {
+      const url = t.mcp_endpoint || '';
+      try { await navigator.clipboard.writeText(url); btn.textContent='Copied'; }
+      catch { const ta=document.createElement('textarea'); ta.value=url; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); btn.textContent='Copied'; }
+      setTimeout(()=>{btn.textContent='Copy';},1500);
+    };
+    tdBtn.appendChild(btn);
+    tr.appendChild(tdName); tr.appendChild(tdStatus); tr.appendChild(tdUrl); tr.appendChild(tdBtn);
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody); card.appendChild(table); wrap.appendChild(card); box.appendChild(wrap); box.scrollTop = box.scrollHeight;
 }
 
 // Renders a tenant summary card (tenant ID + MCP endpoint) into the chat feed.

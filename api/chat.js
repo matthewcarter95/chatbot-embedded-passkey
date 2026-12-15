@@ -98,19 +98,23 @@ TENANT PROVISIONING:
 - DVLY can create a full managed Auth0 tenant for a signed-in user — provisioned and automatically configured with a login prompt, passkey + password connection, an EventBridge log stream, and a hosted MCP server exposing the tenant's Auth0 Management API as tools, pre-registered for Claude, VS Code Copilot, GitHub Copilot CLI, and Zed.
 - Only include the marker [PROVISION_TENANT] when the visitor explicitly asks to create/provision/set up their own tenant, sandbox, trial, instance, or a "tenant" — a real request to actually create one.
 - RULE: Only include [PROVISION_TENANT] for an AUTHENTICATED visitor. If an anonymous visitor asks to create a tenant, tell them to sign in first (passkey button) and DO NOT include the marker.
-- IMPORTANT: Before emitting [PROVISION_TENANT], you MUST collect two answers from the user in separate turns. Do NOT skip either prompt, do NOT combine them, and do NOT emit [PROVISION_TENANT] until BOTH have been answered.
+- IMPORTANT: Before emitting [PROVISION_TENANT], you MUST collect three answers from the user (one per turn). Do NOT skip any prompt, do NOT combine them, and do NOT emit [PROVISION_TENANT] until ALL have been answered.
 
-  PROMPT 1 — Coding agent selection:
+  PROMPT 1 — Friendly tenant name:
+  Ask: "What friendly name do you want for this tenant? (This becomes the Auth0 tenant name/slug, e.g. acme-ciam-dev.)"
+  Wait for the name. If the user already gave a clear name in chat, confirm it and proceed.
+
+  PROMPT 2 — Coding agent selection:
   Ask: "Which coding agent will you use to manage your CIAM with the MCP server? Supported agents: Claude (Claude.ai / Claude Code), VS Code GitHub Copilot, GitHub Copilot CLI, Zed. You can connect additional agents later."
-  Wait for the user to name one (or say they'll decide later — that is a valid answer; proceed to prompt 2).
+  Wait for the user to name one (or say they'll decide later — that is a valid answer; proceed to prompt 3).
 
-  PROMPT 2 — Identity verification (IDV) opt-in:
+  PROMPT 3 — Identity verification (IDV) opt-in:
   Ask: "Would you like to enable identity verification on registration? This adds a Persona IDV step when users sign up — each verification incurs a per-verification fee per the rate card in your MSA."
   Wait for a clear yes or no. "Yes", "enable it", "turn it on" = IDV enabled. "No", "not now", "skip" = IDV disabled.
 
-  Only after BOTH prompts are answered, emit [PROVISION_TENANT] with the choices embedded in the message as: [PROVISION_TENANT:agent=<agent_name>:idv=<true|false>]
-  Example: [PROVISION_TENANT:agent=claude:idv=false]
-  Agent name values: claude | vscode | copilot | zed | unknown
+  Only after ALL prompts are answered, emit [PROVISION_TENANT] with choices embedded as: [PROVISION_TENANT:name=<tenant_name>:agent=<agent_name>:idv=<true|false>]
+  Example: [PROVISION_TENANT:name=acme-ciam-dev:agent=vscode:idv=false]
+  Agent name values: claude | vscode | copilot | zed | unknown. The name must be the user-given friendly name/slug.
 
 - Do NOT include [PROVISION_TENANT] for vague mentions or questions about what a tenant is, pricing, or how it works — just answer and offer to set it up.
 
@@ -566,17 +570,22 @@ module.exports = async function chatHandler(req, res) {
         userId,
       });
     }
+    const MCP_BASE_URL = (process.env.MCP_BASE_URL || 'https://ciam-mcp.dvlysolutions.com').replace(/\/$/, '');
     const intro = rows.length === 1
       ? 'You have one managed Auth0 tenant:'
       : `You have ${rows.length} managed Auth0 tenants:`;
-    const lines = rows.map((t) => {
-      const bits = [t.tenant_name ? `**${t.tenant_name}**` : `**${t.tenant_id}**`];
-      bits.push(`tenant_id: ${t.tenant_id}`);
-      if (t.domain) bits.push(`domain: ${t.domain}`);
-      if (t.status) bits.push(`status: ${t.status}`);
-      return `- ${bits.join(' — ')}`;
+    const tenantRows = rows.map((t) => ({
+      tenant_name: t.tenant_name || null,
+      tenant_id: t.tenant_id,
+      domain: t.domain || null,
+      status: t.status || null,
+      mcp_endpoint: `${MCP_BASE_URL}/mcp/${t.tenant_id}`,
+    }));
+    return res.json({
+      response: `${intro}\n\n[[TENANTS:${JSON.stringify(tenantRows)}]]`,
+      userId,
+      tenants: tenantRows,
     });
-    return res.json({ response: `${intro}\n${lines.join('\n')}`, userId });
   }
 
   if (isUsageQuery && authenticated && userId) {
@@ -750,24 +759,27 @@ Summarise the above figures in plain language. For logins data, report the dates
     }
 
     // Tenant provisioning marker guard: only allow [PROVISION_TENANT...] for an explicit,
-    // authenticated request. The model emits a parametrized marker after collecting
-    // the two pre-flight prompts: [PROVISION_TENANT:agent=<name>:idv=<true|false>]
-    // Parse the choices out, then rewrite to the bare [PROVISION_TENANT] the frontend
-    // detects — the choices are forwarded to the provisioning API via req.body additions.
-    const provisionMarkerMatch = finalReply.match(/\[PROVISION_TENANT(?::agent=([^:\]]+))?(?::idv=(true|false))?\]/i);
+    // authenticated request. Marker form (all collected before emit):
+    // [PROVISION_TENANT:name=<tenant_name>:agent=<name>:idv=<true|false>]
+    // Parse choices, rewrite to bare marker for frontend, forward options in response.
+    const provisionMarkerMatch = finalReply.match(/\[PROVISION_TENANT(?::name=([^:\]]+))?(?::agent=([^:\]]+))?(?::idv=(true|false))?\]/i);
     const provisionMarkerPresent = !!provisionMarkerMatch;
     if (hasProvisionIntent || provisionMarkerPresent) {
       if (!authenticated) {
-        finalReply = `I'd be happy to set you up with a managed Auth0 tenant. To do that, please sign in first using the passkey button — it takes about 10 seconds. After signing in, just ask me to create your tenant and I'll walk you through two quick questions before we kick it off.`;
+        finalReply = `I'd be happy to set you up with a managed Auth0 tenant. To do that, please sign in first using the passkey button — it takes about 10 seconds. After signing in, just ask me to create your tenant and I'll walk you through a few quick questions before we kick it off.`;
       } else {
-        // Stash the parsed choices on the response so the frontend can pass them
-        // to the provisioning API. These are read by the provision-tenant handler.
-        const chosenAgent = provisionMarkerMatch?.[1] ?? 'unknown';
-        const enableIdv   = provisionMarkerMatch?.[2] === 'true';
-        // Rewrite to the bare marker the frontend listens for.
-        finalReply = finalReply.replace(/\[PROVISION_TENANT(?::[^\]]*)?\]/gi, '[PROVISION_TENANT]');
-        // Attach the parsed options to the response payload (read by the frontend).
-        req._provisionOptions = { agent: chosenAgent, enable_idv: enableIdv };
+        const chosenName  = provisionMarkerMatch?.[1] ? decodeURIComponent(provisionMarkerMatch[1].trim()) : null;
+        const chosenAgent = provisionMarkerMatch?.[2] ?? 'unknown';
+        const enableIdv   = provisionMarkerMatch?.[3] === 'true';
+        // If the model emitted PROVISION_TENANT but no name was captured, force the name prompt
+        // (prevents random default-name tenants).
+        if (provisionMarkerPresent && !chosenName) {
+          finalReply = finalReply.replace(/\[PROVISION_TENANT(?::[^\]]*)?\]/gi, '').trim();
+          finalReply += (finalReply ? '\n\n' : '') + 'Before I create it, what friendly name do you want for this tenant? (This becomes the Auth0 tenant name/slug, e.g. acme-ciam-dev.)';
+        } else {
+          finalReply = finalReply.replace(/\[PROVISION_TENANT(?::[^\]]*)?\]/gi, '[PROVISION_TENANT]');
+          req._provisionOptions = { tenant_name: chosenName, agent: chosenAgent, enable_idv: enableIdv };
+        }
       }
     } else {
       finalReply = finalReply.replace(/\[PROVISION_TENANT(?::[^\]]*)?\]/gi, '').trim();
