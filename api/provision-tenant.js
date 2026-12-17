@@ -68,7 +68,17 @@ function defaultTenantName(userEmail) {
   return `${trimmedBase}-${suffix}`;
 }
 
-async function requestProvision(token, tenantName, sub, email, agent, enableIdv) {
+function normalizeCustomDomainHostname(input) {
+  const host = String(input || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/[/?#].*$/, '')
+    .replace(/\.$/, '');
+  return /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/.test(host) ? host : null;
+}
+
+async function requestProvision(token, tenantName, sub, email, agent, enableIdv, region, type, customDomainHostname) {
   const res = await fetch(`${REPORTS_API_URL}/tenants`, {
     method: 'POST',
     headers: {
@@ -79,6 +89,9 @@ async function requestProvision(token, tenantName, sub, email, agent, enableIdv)
     },
     body: JSON.stringify({
       tenant_name: tenantName,
+      region:      region || 'us',
+      type:        type || 'dev',
+      custom_domain_hostname: customDomainHostname || undefined,
       agent:       agent || 'unknown',
       enable_idv:  !!enableIdv,
     }),
@@ -148,10 +161,16 @@ module.exports = async function provisionTenantHandler(req, res) {
 
   const requestedName = sanitizeTenantName(req.body?.tenant_name);
   const tenantName = requestedName || defaultTenantName(email);
+  const allowedRegions = new Set(['us', 'eu', 'au', 'jp', 'ca', 'uk']);
+  const requestedRegion = String(req.body?.region || '').toLowerCase();
+  const region = allowedRegions.has(requestedRegion) ? requestedRegion : 'us';
+  const typeMap = { dev: 'dev', development: 'dev', test: 'test', testing: 'test', staging: 'test', qa: 'test', prod: 'prod', production: 'prod' };
+  const type = typeMap[String(req.body?.type || '').toLowerCase()] || 'dev';
+  const customDomainHostname = normalizeCustomDomainHostname(req.body?.custom_domain_hostname);
 
   try {
     const m2m = await getM2MToken();
-    const created = await requestProvision(m2m, tenantName, sub, email, req.body?.agent, req.body?.enable_idv);
+    const created = await requestProvision(m2m, tenantName, sub, email, req.body?.agent, req.body?.enable_idv, region, type, customDomainHostname);
 
     // Poll until configured (ready/failed) or the budget expires.
     const tenantId = created.tenant_id;

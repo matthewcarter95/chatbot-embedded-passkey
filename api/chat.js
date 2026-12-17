@@ -96,26 +96,10 @@ USAGE & METRICS DATA:
 
 TENANT PROVISIONING:
 - DVLY can create a full managed Auth0 tenant for a signed-in user — provisioned and automatically configured with a login prompt, passkey + password connection, an EventBridge log stream, and a hosted MCP server exposing the tenant's Auth0 Management API as tools, pre-registered for Claude, VS Code Copilot, GitHub Copilot CLI, and Zed.
-- Only include the marker [PROVISION_TENANT] when the visitor explicitly asks to create/provision/set up their own tenant, sandbox, trial, instance, or a "tenant" — a real request to actually create one.
-- RULE: Only include [PROVISION_TENANT] for an AUTHENTICATED visitor. If an anonymous visitor asks to create a tenant, tell them to sign in first (passkey button) and DO NOT include the marker.
-- IMPORTANT: Before emitting [PROVISION_TENANT], you MUST collect three answers from the user (one per turn). Do NOT skip any prompt, do NOT combine them, and do NOT emit [PROVISION_TENANT] until ALL have been answered.
-
-  PROMPT 1 — Friendly tenant name:
-  Ask: "What friendly name do you want for this tenant? (This becomes the Auth0 tenant name/slug, e.g. acme-ciam-dev.)"
-  Wait for the name. If the user already gave a clear name in chat, confirm it and proceed.
-
-  PROMPT 2 — Coding agent selection:
-  Ask: "Which coding agent will you use to manage your CIAM with the MCP server? Supported agents: Claude (Claude.ai / Claude Code), VS Code GitHub Copilot, GitHub Copilot CLI, Zed. You can connect additional agents later."
-  Wait for the user to name one (or say they'll decide later — that is a valid answer; proceed to prompt 3).
-
-  PROMPT 3 — Identity verification (IDV) opt-in:
-  Ask: "Would you like to enable identity verification on registration? This adds a Persona IDV step when users sign up — each verification incurs a per-verification fee per the rate card in your MSA."
-  Wait for a clear yes or no. "Yes", "enable it", "turn it on" = IDV enabled. "No", "not now", "skip" = IDV disabled.
-
-  Only after ALL prompts are answered, emit [PROVISION_TENANT] with choices embedded as: [PROVISION_TENANT:name=<tenant_name>:agent=<agent_name>:idv=<true|false>]
-  Example: [PROVISION_TENANT:name=acme-ciam-dev:agent=vscode:idv=false]
-  Agent name values: claude | vscode | copilot | zed | unknown. The name must be the user-given friendly name/slug.
-
+- Tenant creation uses a deterministic guided flow. If the user asks to create/provision/set up a tenant, the backend asks one question per turn for: friendly name, region (default us), environment type (dev/test/prod; default dev), custom Auth0 hostname, and final confirmation.
+- If the user is not signed in, tell them to sign in with the passkey button first and do not emit [PROVISION_TENANT].
+- Never invent tenant names, regions, types, or hostnames. Never emit [PROVISION_TENANT] yourself — the guided flow owns that marker.
+- Do NOT treat a tenant-creation request as a tenant-list request, even if a tenant with a similar name already exists.
 - Do NOT include [PROVISION_TENANT] for vague mentions or questions about what a tenant is, pricing, or how it works — just answer and offer to set it up.
 
 POST-PROVISIONING AGENT GUIDANCE:
@@ -234,20 +218,195 @@ function pickReadTool(message) {
   return null;
 }
 
-// "what tenants do I have?" / "list my tenants" — answered deterministically from
-// the injected inventory, never by the LLM.
 const TENANT_LIST_NOUN_RE = /\b(tenants?|tenant ids?|tenant names?|managed tenants?)\b/i;
 const TENANT_LIST_VERB_RE = /\b(list|lis|lst|show|what|which|tell me|display|see|view|how many|enumerate|my)\b/i;
+const TENANT_ACTION_VERB_RE = /\b(create|provision|spin ?up|set ?up|stand ?up|launch|open|make|deactivate|delete|remove|update|change|configure|enable|disable)\b/i;
 function isTenantListIntent(message) {
   const m = (message || '').toLowerCase().trim();
   if (!TENANT_LIST_NOUN_RE.test(m)) return false;
+  if (TENANT_ACTION_VERB_RE.test(m)) return false;
   if (TENANT_LIST_VERB_RE.test(m)) return true;
-  // short messages like "tenants" / "my tenants" / "tenant list"
   return m.split(/\s+/).length <= 4;
 }
 const CUSTOM_DOMAIN_INTENT_RE = /\b(custom domain|auth domain|app domain|domain for (?:my )?apps?|cname|dns|rp ?id|relying party(?: identifier)?|verify (?:my )?domain)\b/i;
 function isCustomDomainIntent(message) {
   return CUSTOM_DOMAIN_INTENT_RE.test(message || '');
+}
+const TENANT_CREATE_VERB_RE = /\b(create|provision|spin ?up|set ?up|stand ?up|launch|start|make me|give me|get me)\b/i;
+const TENANT_CREATE_NOUN_RE = /\b(tenants?|auth0 tenants?|ciam tenants?|sandbox|trial|instance|environment)s?\b/i;
+function isCreateTenantIntent(message) {
+  const m = String(message || '');
+  return TENANT_CREATE_VERB_RE.test(m) && TENANT_CREATE_NOUN_RE.test(m);
+}
+function slugifyTenantName(input) {
+  return String(input || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+/, '')
+    .slice(0, 63)
+    .replace(/-+$/, '') || null;
+}
+function extractRequestedTenantName(text) {
+  const raw = String(text || '');
+  const quoted = raw.match(/['"]([a-z0-9][a-z0-9 _-]{1,61})['"]/i);
+  if (quoted) return slugifyTenantName(quoted[1]);
+  const named = raw.match(/\b(?:name(?:d)?(?:\s+it)?|called|tenant(?:'s)? name(?: is)?)\s+(?:to\s+)?([a-z0-9][a-z0-9 _-]{1,61})/i);
+  if (named) return slugifyTenantName(named[1]);
+  const slug = raw.match(/\b([a-z][a-z0-9]*(?:[-_][a-z0-9]+)+)\b/i);
+  return slug ? slugifyTenantName(slug[1]) : null;
+}
+const PROVISION_REGION_MAP = {
+  us: 'us', usa: 'us', 'united states': 'us', eu: 'eu', europe: 'eu', au: 'au',
+  australia: 'au', jp: 'jp', japan: 'jp', ca: 'ca', canada: 'ca', uk: 'uk',
+  'united kingdom': 'uk', britain: 'uk',
+};
+function extractProvisionRegion(text) {
+  const match = String(text || '').toLowerCase().match(/\b(us|usa|united states|eu|europe|au|australia|jp|japan|ca|canada|uk|united kingdom|britain)\b/);
+  return match ? PROVISION_REGION_MAP[match[1]] : null;
+}
+const PROVISION_TYPE_MAP = {
+  dev: 'dev', development: 'dev', test: 'test', testing: 'test', staging: 'test',
+  qa: 'test', prod: 'prod', production: 'prod',
+};
+function extractProvisionType(text) {
+  const match = String(text || '').toLowerCase().match(/\b(dev|development|test|testing|staging|qa|prod|production)\b/);
+  return match ? PROVISION_TYPE_MAP[match[1]] : null;
+}
+function normalizeProvisionHostname(value) {
+  const host = String(value || '').trim().toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/[/?#].*$/, '')
+    .replace(/\.$/, '');
+  return /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/.test(host) ? host : null;
+}
+function extractProvisionHostname(text) {
+  const raw = String(text || '');
+  if (/\b(skip|none|no custom domain|without a custom domain|derive it|default|no custom hostname)\b/i.test(raw)) return '';
+  const labelled = raw.match(/\b(?:hostname|custom domain|auth domain|domain)\b\s*(?:is|:|=|to)?\s*([a-z0-9][a-z0-9.-]*\.[a-z]{2,})\b/i);
+  if (labelled) return normalizeProvisionHostname(labelled[1]);
+  const standalone = raw.trim().match(/^([a-z0-9][a-z0-9.-]*\.[a-z]{2,})$/i);
+  return standalone ? normalizeProvisionHostname(standalone[1]) : null;
+}
+function isProvisionConfirmation(text) {
+  return /^(yes|y|confirm|confirmed|go ahead|proceed|create it|do it|looks good|that'?s right)\b/i.test(String(text || '').trim());
+}
+function isProvisionCancellation(text) {
+  return /^(cancel|stop|abort|nevermind|never mind)\b/i.test(String(text || '').trim());
+}
+const PROVISION_STATE_RE = /\[\[PROVISION_STATE:([A-Za-z0-9_-]+)\]\]/;
+function encodeProvisionState(state) {
+  return `[[PROVISION_STATE:${Buffer.from(JSON.stringify(state)).toString('base64url')}]]`;
+}
+function decodeProvisionState(text) {
+  const match = String(text || '').match(PROVISION_STATE_RE);
+  if (!match) return null;
+  try {
+    const state = JSON.parse(Buffer.from(match[1], 'base64url').toString('utf8'));
+    return state && typeof state === 'object' ? state : null;
+  } catch {
+    return null;
+  }
+}
+function latestProvisionState(turns) {
+  for (let i = (turns || []).length - 1; i >= 0; i--) {
+    const turn = turns[i];
+    if (turn?.role !== 'assistant') continue;
+    const state = decodeProvisionState(turn.content);
+    if (state) return state;
+  }
+  return null;
+}
+function startProvisionState(text) {
+  const name = extractRequestedTenantName(text);
+  const region = extractProvisionRegion(text);
+  const type = extractProvisionType(text);
+  const hostname = extractProvisionHostname(text);
+  const state = { step: 'name', name, region, type, hostname };
+  if (name) state.step = 'region';
+  if (name && region) state.step = 'type';
+  if (name && region && type) state.step = 'hostname';
+  if (name && region && type && hostname !== null) state.step = 'confirm';
+  return state;
+}
+function hostnameLabel(state) {
+  if (!state.hostname) return 'derived from your email domain';
+  return state.hostname;
+}
+function provisionStepPrompt(state) {
+  if (state.step === 'name') {
+    return 'What friendly name do you want for this tenant? This becomes the Auth0 tenant name/slug, e.g. acme-ciam-dev.';
+  }
+  if (state.step === 'region') {
+    return 'Which region should this tenant run in? Options: us, eu, au, jp, ca, uk. Default: us (reply "us" or "default").';
+  }
+  if (state.step === 'type') {
+    return 'Which environment type? dev, test, or prod (staging maps to test). Default: dev.';
+  }
+  if (state.step === 'hostname') {
+    return 'What hostname should we use for the custom Auth0 domain? Reply with just the hostname, e.g. auth.example.com, or "skip" to derive one later.';
+  }
+  return `Please confirm: tenant "${state.name}" in ${state.region || 'us'} as ${state.type || 'dev'}, with custom domain ${hostnameLabel(state)}. Reply "yes" to create it, or tell me what to change.`;
+}
+function provisionStepReply(state) {
+  return { response: `${provisionStepPrompt(state)}\n\n${encodeProvisionState(state)}` };
+}
+function handleProvisionPreflight({ authenticated, message, priorTurns }) {
+  const text = String(message || '').trim();
+  let state = latestProvisionState(priorTurns);
+  const createIntent = isCreateTenantIntent(text);
+  if (!state && !createIntent) return null;
+  if (isProvisionCancellation(text)) {
+    return state ? { response: 'No problem — I have not created anything. Ask me to create a tenant whenever you are ready.' } : null;
+  }
+  if (!authenticated) {
+    return { response: 'I can create that tenant for you — please sign in with the passkey button first, then ask me again.' };
+  }
+  if (!state || createIntent) {
+    state = startProvisionState(text);
+    return provisionStepReply(state);
+  }
+  if (state.step === 'name') {
+    const name = extractRequestedTenantName(text);
+    if (!name) return provisionStepReply(state);
+    return provisionStepReply({ ...state, name, step: 'region' });
+  }
+  if (state.step === 'region') {
+    const region = /\b(default|standard)\b/i.test(text) ? 'us' : extractProvisionRegion(text);
+    if (!region) return provisionStepReply(state);
+    return provisionStepReply({ ...state, region, step: 'type' });
+  }
+  if (state.step === 'type') {
+    const type = /\b(default|standard)\b/i.test(text) ? 'dev' : extractProvisionType(text);
+    if (!type) return provisionStepReply(state);
+    return provisionStepReply({ ...state, type, step: 'hostname' });
+  }
+  if (state.step === 'hostname') {
+    const hostname = extractProvisionHostname(text);
+    if (hostname === null) return provisionStepReply(state);
+    return provisionStepReply({ ...state, hostname, step: 'confirm' });
+  }
+  const updatedName = extractRequestedTenantName(text);
+  const updatedRegion = extractProvisionRegion(text);
+  const updatedType = extractProvisionType(text);
+  const updatedHostname = extractProvisionHostname(text);
+  let changed = false;
+  if (updatedName) { state.name = updatedName; changed = true; }
+  if (updatedRegion) { state.region = updatedRegion; changed = true; }
+  if (updatedType) { state.type = updatedType; changed = true; }
+  if (updatedHostname !== null) { state.hostname = updatedHostname; changed = true; }
+  if (changed) return provisionStepReply({ ...state, step: 'confirm' });
+  if (!isProvisionConfirmation(text)) return provisionStepReply({ ...state, step: 'confirm' });
+  return {
+    response: `Great — creating tenant "${state.name}" in ${state.region} as ${state.type} with custom domain ${hostnameLabel(state)}.\n\n[PROVISION_TENANT]`,
+    provisionOptions: {
+      tenant_name: state.name,
+      region: state.region,
+      type: state.type,
+      custom_domain_hostname: state.hostname || null,
+      agent: 'unknown',
+      enable_idv: false,
+    },
+  };
 }
 
 /** Pull the first JSON object out of an LLM response. */
@@ -567,6 +726,23 @@ module.exports = async function chatHandler(req, res) {
     }
   }
 
+  const NO_TENANT_PATTERN = /your account does not yet have a tenant configured|no tenant assigned|contact support@dvlysolutions\.com to get your tenant set up/i;
+  const priorTurns = Array.isArray(history)
+    ? history
+        .filter(m => m && typeof m.content === 'string' && (m.role === 'user' || m.role === 'assistant'))
+        .filter(m => !(m.role === 'assistant' && NO_TENANT_PATTERN.test(m.content)))
+        .map(m => ({ ...m, content: m.content.replace(/\[\[CHART:\{.*?\}\]\]/gs, '').trim() }))
+        .slice(-20)
+        .map(m => ({ role: m.role, content: m.content }))
+    : [];
+
+  const provisionPreflight = handleProvisionPreflight({ authenticated, message, priorTurns });
+  if (provisionPreflight) {
+    const payload = { response: provisionPreflight.response, userId };
+    if (provisionPreflight.provisionOptions) payload.provisionOptions = provisionPreflight.provisionOptions;
+    return res.json(payload);
+  }
+
   // Deterministic tenant list: answer straight from the inventory so the reply is
   // always complete and accurate (never truncated or hallucinated by the model).
   // Takes precedence over the broad usage-intent regex (e.g. "how many tenants…").
@@ -662,25 +838,8 @@ Summarise the above figures in plain language. For logins data, report the dates
     }
   }
 
-  // --- Build messages array (keep last 20 turns) ---
-  // When live usage data is available, strip any prior assistant turns that
-  // incorrectly said the tenant wasn't configured — they would anchor the model
-  // to repeat that wrong answer despite the new data in the system prompt.
-  const NO_TENANT_PATTERN = /your account does not yet have a tenant configured|no tenant assigned|contact support@dvlysolutions\.com to get your tenant set up/i;
-
-  const priorTurns = Array.isArray(history)
-    ? history
-        .filter(m => m && typeof m.content === 'string' && (m.role === 'user' || m.role === 'assistant'))
-        .filter(m => !(m.role === 'assistant' && NO_TENANT_PATTERN.test(m.content)))
-        // Strip any [[CHART:{...}]] tokens from history — the model must never see
-        // or imitate them; only the server appends the deterministic token.
-        .map(m => ({ ...m, content: m.content.replace(/\[\[CHART:\{.*?\}\]\]/gs, '').trim() }))
-        .slice(-20)
-        .map(m => ({ role: m.role, content: [{ text: m.content }] }))
-    : [];
-
   const messages = [
-    ...priorTurns,
+    ...priorTurns.map(t => ({ role: t.role, content: [{ text: t.content }] })),
     { role: 'user', content: [{ text: message }] }
   ];
 
@@ -740,10 +899,7 @@ Summarise the above figures in plain language. For logins data, report the dates
     );
 
     // Provision intent: an explicit request to create/provision a managed tenant.
-    const hasProvisionIntent = (
-      /\b(create|provision|spin ?up|set ?up|stand ?up|launch|open|make (?:me|us)|give me|get me|start)\b/.test(userMessage) &&
-      /\b(tenant|sandbox|trial|instance|environment|auth0 tenant|ciam tenant)\b/.test(userMessage)
-    );
+    const hasProvisionIntent = isCreateTenantIntent(userMessage);
     let finalReply = reply;
     // The model must never influence the chart token. Strip anything that looks
     // like a chart token out of the LLM output (it sometimes echoes one from an

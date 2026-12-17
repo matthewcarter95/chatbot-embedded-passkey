@@ -232,8 +232,9 @@ window.sendMessage = async function sendMessage() {
     reply = reply.replace(/\[PROVISION_TENANT\]/g, '').trim();
     const provisionOptions = data.provisionOptions || null;
 
+    const displayReply = reply.replace(/\[\[PROVISION_STATE:[^\]]*\]\]/g, '').trim();
     conversationHistory.push({ role: 'assistant', content: reply });
-    appendMessage(reply, 'assistant');
+    appendMessage(displayReply, 'assistant');
     if (chartSpec) renderChart(chartSpec);
     if (tenantsList) renderTenantTable(tenantsList);
 
@@ -379,10 +380,14 @@ window.provisionTenant = async function provisionTenant(requestedText, provision
   }
   const opts = provisionOptions || {};
   const requestedName = opts.tenant_name || extractTenantName(requestedText) || extractTenantNameFromHistory();
+  const region = opts.region || 'us';
+  const environmentType = opts.type || 'dev';
+  const customHostname = opts.custom_domain_hostname || null;
+  const details = `${region}/${environmentType}${customHostname ? `, ${customHostname}` : ''}`;
   appendMessage(
     requestedName
-      ? `Creating your tenant "${requestedName}". Provisioning and configuration typically take about a minute...`
-      : 'Creating your tenant. Provisioning and configuration typically take about a minute...',
+      ? `Creating your tenant "${requestedName}" (${details}). Provisioning and configuration typically take about a minute...`
+      : `Creating your tenant (${details}). Provisioning and configuration typically take about a minute...`,
     'assistant'
   );
 
@@ -397,6 +402,9 @@ window.provisionTenant = async function provisionTenant(requestedText, provision
         idToken: currentUser.idToken ?? null,
         email: currentUser.email ?? null,
         tenant_name: requestedName || null,
+        region,
+        type: environmentType,
+        custom_domain_hostname: customHostname,
         agent: opts.agent || null,
         enable_idv: !!opts.enable_idv,
       }),
