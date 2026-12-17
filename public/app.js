@@ -503,15 +503,38 @@ function renderTenantTable(rows) {
     const code = document.createElement('code'); code.style.cssText='font-size:11px;'; code.textContent=t.mcp_endpoint||''; tdUrl.appendChild(code);
     const tdBtn = document.createElement('td');
     tdBtn.style.cssText = 'padding:8px;vertical-align:top;border-bottom:1px solid #e2e8f0;';
-    const btn = document.createElement('button'); btn.textContent='Copy'; btn.className='btn-sm';
-    btn.style.cssText='white-space:nowrap;padding:4px 10px;font-size:11px;';
+    const btn = document.createElement('button'); btn.textContent='Copy URL'; btn.className='btn-sm';
+    btn.style.cssText='white-space:nowrap;padding:4px 10px;font-size:11px;margin-right:6px;';
     btn.onclick = async () => {
       const url = t.mcp_endpoint || '';
       try { await navigator.clipboard.writeText(url); btn.textContent='Copied'; }
       catch { const ta=document.createElement('textarea'); ta.value=url; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); btn.textContent='Copied'; }
-      setTimeout(()=>{btn.textContent='Copy';},1500);
+      setTimeout(()=>{btn.textContent='Copy URL';},1500);
+    };
+    const deact = document.createElement('button'); deact.textContent='Deactivate'; deact.className='btn-sm';
+    deact.style.cssText='white-space:nowrap;padding:4px 10px;font-size:11px;border-color:#fca5a5;color:#b91c1c;background:#fff;';
+    deact.onclick = async () => {
+      const name = t.tenant_name || t.tenant_id;
+      const ok = confirm(`Are you sure you want to deactivate "${name}"?\n\nThe friendly name cannot be reused. The tenant will be removed from your list and Auth0 tenant deletion will be queued.`);
+      if (!ok) return;
+      deact.disabled = true; deact.textContent='...';
+      try {
+        const res = await fetch(`${API_BASE}/api/deactivate-tenant`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...(currentUser?.accessToken ? { 'Authorization': `Bearer ${currentUser.accessToken}` } : {}) },
+          body: JSON.stringify({ tenant_id: t.tenant_id, tenant_name: t.tenant_name || null, confirm: true, email: currentUser?.email || null })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Deactivation failed');
+        tr.style.opacity='0.45'; deact.textContent='Deactivated'; st.textContent=data.status || 'delete_requested';
+        appendMessage(data.message || `Deactivation requested for "${name}".`, 'assistant');
+      } catch (err) {
+        deact.disabled=false; deact.textContent='Deactivate';
+        appendMessage(`Couldn't deactivate tenant: ${err.message}`, 'assistant error');
+      }
     };
     tdBtn.appendChild(btn);
+    tdBtn.appendChild(deact);
     tr.appendChild(tdName); tr.appendChild(tdStatus); tr.appendChild(tdUrl); tr.appendChild(tdBtn);
     tbody.appendChild(tr);
   });

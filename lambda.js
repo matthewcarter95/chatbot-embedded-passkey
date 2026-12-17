@@ -48,6 +48,7 @@ const routes = {
   'POST /api/managed-msa/init':         () => require('./api/managed-msa'),
   'POST /api/provision-tenant':         () => require('./api/provision-tenant'),
   'POST /api/tenant-status':            () => require('./api/tenant-status'),
+  'POST /api/deactivate-tenant':        () => require('./api/deactivate-tenant'),
 };
 
 function respond(statusCode, body, extraHeaders = {}, requestOrigin = '') {
