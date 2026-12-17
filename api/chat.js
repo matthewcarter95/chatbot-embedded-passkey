@@ -237,10 +237,17 @@ function pickReadTool(message) {
 // "what tenants do I have?" / "list my tenants" — answered deterministically from
 // the injected inventory, never by the LLM.
 const TENANT_LIST_NOUN_RE = /\b(tenants?|tenant ids?|tenant names?|managed tenants?)\b/i;
-const TENANT_LIST_VERB_RE = /\b(list|show|what|which|tell me|display|see|view|how many|enumerate)\b/i;
+const TENANT_LIST_VERB_RE = /\b(list|lis|lst|show|what|which|tell me|display|see|view|how many|enumerate|my)\b/i;
 function isTenantListIntent(message) {
-  const m = message.toLowerCase();
-  return TENANT_LIST_NOUN_RE.test(m) && TENANT_LIST_VERB_RE.test(m);
+  const m = (message || '').toLowerCase().trim();
+  if (!TENANT_LIST_NOUN_RE.test(m)) return false;
+  if (TENANT_LIST_VERB_RE.test(m)) return true;
+  // short messages like "tenants" / "my tenants" / "tenant list"
+  return m.split(/\s+/).length <= 4;
+}
+const CUSTOM_DOMAIN_INTENT_RE = /\b(custom domain|auth domain|app domain|domain for (?:my )?apps?|cname|dns|rp ?id|relying party(?: identifier)?|verify (?:my )?domain)\b/i;
+function isCustomDomainIntent(message) {
+  return CUSTOM_DOMAIN_INTENT_RE.test(message || '');
 }
 
 /** Pull the first JSON object out of an LLM response. */
@@ -546,6 +553,11 @@ module.exports = async function chatHandler(req, res) {
           const parts = [`- name: ${t.tenant_name || '(unknown)'}`, `tenant_id: ${t.tenant_id}`];
           if (t.domain) parts.push(`domain: ${t.domain}`);
           if (t.status) parts.push(`status: ${t.status}`);
+          if (t.custom_domain) parts.push(`custom_domain: ${t.custom_domain}`);
+          if (t.custom_domain_app_url) parts.push(`app_domain: ${t.custom_domain_app_url}`);
+          if (t.custom_domain_rp_id) parts.push(`rp_id: ${t.custom_domain_rp_id}`);
+          if (t.custom_domain_cname_name && t.custom_domain_cname_value) parts.push(`cname: ${t.custom_domain_cname_name} -> ${t.custom_domain_cname_value}`);
+          if (t.custom_domain_status) parts.push(`custom_domain_status: ${t.custom_domain_status}`);
           return parts.join(' | ');
         }).join('\n') +
         `\n\nRules for this list:\n` +
@@ -559,7 +571,8 @@ module.exports = async function chatHandler(req, res) {
   // always complete and accurate (never truncated or hallucinated by the model).
   // Takes precedence over the broad usage-intent regex (e.g. "how many tenants…").
   const tenantNames = tenantInventory.map((t) => t.tenant_name).filter(Boolean);
-  if (authenticated && isTenantListIntent(message) &&
+  const customDomainRequested = isCustomDomainIntent(message);
+  if (authenticated && (isTenantListIntent(message) || customDomainRequested) &&
       !isTenantConfigIntent(message) && !isTenantReadIntent(message, tenantNames)) {
     const rows = tenantInventory.length
       ? tenantInventory
@@ -571,18 +584,36 @@ module.exports = async function chatHandler(req, res) {
       });
     }
     const MCP_BASE_URL = (process.env.MCP_BASE_URL || 'https://ciam-mcp.dvlysolutions.com').replace(/\/$/, '');
-    const intro = rows.length === 1
-      ? 'You have one managed Auth0 tenant:'
-      : `You have ${rows.length} managed Auth0 tenants:`;
+    const intro = customDomainRequested && !isTenantListIntent(message)
+      ? (rows.length === 1 ? 'Custom-domain setup for your managed Auth0 tenant:' : `Custom-domain setup for your ${rows.length} managed Auth0 tenants:`)
+      : (rows.length === 1 ? 'You have one managed Auth0 tenant:' : `You have ${rows.length} managed Auth0 tenants:`);
     const tenantRows = rows.map((t) => ({
       tenant_name: t.tenant_name || null,
       tenant_id: t.tenant_id,
       domain: t.domain || null,
       status: t.status || null,
       mcp_endpoint: `${MCP_BASE_URL}/mcp/${t.tenant_id}`,
+      custom_domain: t.custom_domain || null,
+      custom_domain_app_url: t.custom_domain_app_url || (t.custom_domain ? `https://${t.custom_domain}` : null),
+      custom_domain_apex: t.custom_domain_apex || null,
+      custom_domain_rp_id: t.custom_domain_rp_id || null,
+      custom_domain_status: t.custom_domain_status || null,
+      custom_domain_verification_status: t.custom_domain_verification_status || null,
+      custom_domain_cname_name: t.custom_domain_cname_name || null,
+      custom_domain_cname_value: t.custom_domain_cname_value || null,
+      custom_domain_error: t.custom_domain_error || null,
     }));
+    const dnsNotes = tenantRows.map((t) => {
+      const label = t.tenant_name || t.tenant_id;
+      if (t.custom_domain_error) return `${label}: custom domain setup is pending — ${t.custom_domain_error}`;
+      if (!t.custom_domain) return `${label}: no custom domain has been provisioned yet.`;
+      const cname = t.custom_domain_cname_name && t.custom_domain_cname_value
+        ? `Create a CNAME record \`${t.custom_domain_cname_name}\` → \`${t.custom_domain_cname_value}\` at the DNS provider for \`${t.custom_domain_apex || t.custom_domain}\`. Keep the proxy/CDN setting off for this record, wait for propagation, then verify the domain in Auth0.`
+        : `Auth0 is still preparing the CNAME verification record for \`${t.custom_domain}\`; check again shortly.`;
+      return `${label}: use \`${t.custom_domain_app_url}\` as the Auth0 domain in your apps (RP ID \`${t.custom_domain_rp_id || t.custom_domain_apex}\`). ${cname}`;
+    });
     return res.json({
-      response: `${intro}\n\n[[TENANTS:${JSON.stringify(tenantRows)}]]`,
+      response: [intro, ...dnsNotes].join('\n\n') + `\n\n[[TENANTS:${JSON.stringify(tenantRows)}]]`,
       userId,
       tenants: tenantRows,
     });

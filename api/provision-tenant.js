@@ -185,6 +185,15 @@ module.exports = async function provisionTenantHandler(req, res) {
       configured_at: statusInfo.configured_at ?? null,
       error: statusInfo.error ?? null,
       warning: statusInfo.warning ?? null,
+      custom_domain: statusInfo.custom_domain ?? null,
+      custom_domain_app_url: statusInfo.custom_domain_app_url ?? (statusInfo.custom_domain ? `https://${statusInfo.custom_domain}` : null),
+      custom_domain_apex: statusInfo.custom_domain_apex ?? null,
+      custom_domain_rp_id: statusInfo.custom_domain_rp_id ?? null,
+      custom_domain_status: statusInfo.custom_domain_status ?? null,
+      custom_domain_verification_status: statusInfo.custom_domain_verification_status ?? null,
+      custom_domain_cname_name: statusInfo.custom_domain_cname_name ?? null,
+      custom_domain_cname_value: statusInfo.custom_domain_cname_value ?? null,
+      custom_domain_error: statusInfo.custom_domain_error ?? null,
       mcp_endpoint: `${MCP_BASE_URL}/mcp/${tenantId}`,
     });
   } catch (err) {

@@ -40,7 +40,7 @@ window.signup = async function signup() {
       })
     });
     const challengeData = await challengeRes.json();
-    if (!challengeRes.ok) throw new Error(challengeData.error_description || 'Challenge failed');
+    if (!challengeRes.ok) throw new Error(challengeData.error_description || challengeData.message || challengeData.error || 'Challenge failed');
 
     // 2. Create WebAuthn credential
     const opts = challengeData.authn_params_public_key;
@@ -68,7 +68,7 @@ window.signup = async function signup() {
       })
     });
     const tokenData = await tokenRes.json();
-    if (!tokenRes.ok) throw new Error(tokenData.error_description || 'Signup failed');
+    if (!tokenRes.ok) throw new Error(tokenData.error_description || tokenData.message || tokenData.error || 'Signup failed');
 
     setUser(email, tokenData);
   } catch (err) {
@@ -90,7 +90,7 @@ window.login = async function login() {
       body: JSON.stringify({ client_id: CLIENT_ID, realm: 'passkey' })
     });
     const challengeData = await challengeRes.json();
-    if (!challengeRes.ok) throw new Error(challengeData.error_description || 'Challenge failed');
+    if (!challengeRes.ok) throw new Error(challengeData.error_description || challengeData.message || challengeData.error || 'Challenge failed');
 
     // 2. Get WebAuthn assertion from authenticator
     const opts = challengeData.authn_params_public_key ?? challengeData.publicKey;
@@ -126,7 +126,7 @@ window.login = async function login() {
       })
     });
     const tokenData = await tokenRes.json();
-    if (!tokenRes.ok) throw new Error(tokenData.error_description || 'Login failed');
+    if (!tokenRes.ok) throw new Error(tokenData.error_description || tokenData.message || tokenData.error || 'Login failed');
 
     // Extract email from id_token (verified by Auth0, not user-provided)
     let email = null;
@@ -407,6 +407,7 @@ window.provisionTenant = async function provisionTenant(requestedText, provision
     renderTenantCard(data);
     if (data.ready) {
       appendMessage(`Your tenant ${data.domain} is live and fully configured. Ask me for usage data any time.`, 'assistant');
+      if (data.custom_domain) appendMessage(formatCustomDomainInstructions(data), 'assistant');
     } else {
       const detail = data.error ? ` (${data.error})` : '';
       appendMessage(
@@ -417,6 +418,7 @@ window.provisionTenant = async function provisionTenant(requestedText, provision
       const final = await pollTenantUntilReady(data.tenant_id, currentUser.accessToken);
       if (final && final.status === 'ready') {
         appendMessage(`Your tenant ${final.domain || data.domain} is now fully configured and ready to use.`, 'assistant');
+        if (final.custom_domain) appendMessage(formatCustomDomainInstructions(final), 'assistant');
       } else if (final && final.status === 'failed') {
         appendMessage(`Configuration of your tenant ran into a problem${final.error ? `: ${final.error}` : ''}.`, 'assistant error');
       }
@@ -465,6 +467,62 @@ function extractTenantNameFromHistory() {
   return null;
 }
 
+function copyTextWithFeedback(btn, text, original) {
+  if (!text) return;
+  try {
+    navigator.clipboard.writeText(text);
+    btn.textContent = 'Copied';
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    btn.textContent = 'Copied';
+  }
+  setTimeout(() => { btn.textContent = original; }, 1500);
+}
+
+function customDomainSummary(t) {
+  const lines = [];
+  if (t.custom_domain) lines.push(`Auth domain: ${t.custom_domain}`);
+  if (t.custom_domain_app_url) lines.push(`Use in apps: ${t.custom_domain_app_url}`);
+  if (t.custom_domain_rp_id) lines.push(`RP ID: ${t.custom_domain_rp_id}`);
+  if (t.custom_domain_cname_name && t.custom_domain_cname_value) {
+    lines.push(`CNAME: ${t.custom_domain_cname_name} -> ${t.custom_domain_cname_value}`);
+  } else if (t.custom_domain_status) {
+    lines.push(`Status: ${t.custom_domain_status}`);
+  }
+  if (t.custom_domain_error) lines.push(`Setup issue: ${t.custom_domain_error}`);
+  return lines;
+}
+
+function formatCustomDomainInstructions(info) {
+  if (!info) return '';
+  const name = info.tenant_name || info.tenant_id || 'tenant';
+  if (info.custom_domain_error) {
+    return `Custom-domain setup for ${name} is pending: ${info.custom_domain_error}`;
+  }
+  if (!info.custom_domain) return '';
+  const lines = [
+    `Custom domain for ${name}: ${info.custom_domain}`,
+    `Use ${info.custom_domain_app_url || `https://${info.custom_domain}`} as the Auth0 domain in your apps.`,
+    `Passkey RP ID: ${info.custom_domain_rp_id || info.custom_domain_apex || info.custom_domain}.`,
+  ];
+  if (info.custom_domain_cname_name && info.custom_domain_cname_value) {
+    const apex = info.custom_domain_apex || info.custom_domain_cname_name.split('.').slice(-2).join('.');
+    lines.push(
+      `DNS: at the provider for ${apex}, create CNAME ${info.custom_domain_cname_name} -> ${info.custom_domain_cname_value}.`,
+      'Keep any proxy/CDN setting off for this record, wait for propagation, then verify the domain in Auth0.',
+      'Keep this CNAME in place permanently so Auth0 can renew the certificate.'
+    );
+  } else {
+    lines.push('Auth0 is still preparing the DNS verification record; ask me again shortly for the CNAME.');
+  }
+  return lines.join('\n');
+}
+
 function renderTenantTable(rows) {
   if (!Array.isArray(rows) || rows.length === 0) return;
   const box = document.getElementById('chatBox');
@@ -498,6 +556,12 @@ function renderTenantTable(rows) {
     const dom = document.createElement('div'); dom.textContent = t.domain || '';
     const st = document.createElement('div'); st.style.cssText='color:#64748b;font-size:11px;'; st.textContent=t.status||'';
     tdStatus.appendChild(dom); tdStatus.appendChild(st);
+    customDomainSummary(t).forEach(line => {
+      const cd = document.createElement('div');
+      cd.style.cssText='color:#64748b;font-size:11px;margin-top:3px;word-break:break-all;';
+      cd.textContent = line;
+      tdStatus.appendChild(cd);
+    });
     const tdUrl = document.createElement('td');
     tdUrl.style.cssText = 'padding:8px;vertical-align:top;border-bottom:1px solid #e2e8f0;word-break:break-all;';
     const code = document.createElement('code'); code.style.cssText='font-size:11px;'; code.textContent=t.mcp_endpoint||''; tdUrl.appendChild(code);
@@ -534,6 +598,13 @@ function renderTenantTable(rows) {
       }
     };
     tdBtn.appendChild(btn);
+    if (t.custom_domain_cname_name && t.custom_domain_cname_value) {
+      const dnsBtn = document.createElement('button');
+      dnsBtn.textContent='Copy DNS'; dnsBtn.className='btn-sm';
+      dnsBtn.style.cssText='white-space:nowrap;padding:4px 10px;font-size:11px;margin-right:6px;';
+      dnsBtn.onclick = () => copyTextWithFeedback(dnsBtn, `${t.custom_domain_cname_name} -> ${t.custom_domain_cname_value}`, 'Copy DNS');
+      tdBtn.appendChild(dnsBtn);
+    }
     tdBtn.appendChild(deact);
     tr.appendChild(tdName); tr.appendChild(tdStatus); tr.appendChild(tdUrl); tr.appendChild(tdBtn);
     tbody.appendChild(tr);
@@ -561,6 +632,11 @@ function renderTenantCard(info) {
     ['Domain', info.domain],
     ['Status', info.status],
     ['MCP Server', info.mcp_endpoint],
+    ['Custom domain', info.custom_domain],
+    ['Use in apps', info.custom_domain_app_url],
+    ['RP ID', info.custom_domain_rp_id],
+    ['CNAME', info.custom_domain_cname_name && info.custom_domain_cname_value ? `${info.custom_domain_cname_name} -> ${info.custom_domain_cname_value}` : null],
+    ['DNS status', info.custom_domain_verification_status || info.custom_domain_status],
   ];
   for (const [label, value] of rows) {
     if (!value) continue;

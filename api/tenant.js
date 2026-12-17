@@ -107,6 +107,16 @@ async function getTenantInventory(tenantIds) {
         tenant_name: body.tenant_name,
         domain:      body.domain,
         status:      body.status,
+        custom_domain: body.custom_domain,
+        custom_domain_app_url: body.custom_domain_app_url,
+        custom_domain_apex: body.custom_domain_apex,
+        custom_domain_rp_id: body.custom_domain_rp_id,
+        custom_domain_status: body.custom_domain_status,
+        custom_domain_verification_status: body.custom_domain_verification_status,
+        custom_domain_cname_name: body.custom_domain_cname_name,
+        custom_domain_cname_value: body.custom_domain_cname_value,
+        custom_domain_error: body.custom_domain_error,
+        custom_domain_verification_methods: body.custom_domain_verification_methods,
       };
     } catch (err) {
       console.warn(`[tenant] inventory lookup failed for ${id}:`, err.message);
