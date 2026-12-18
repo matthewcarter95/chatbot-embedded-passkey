@@ -301,7 +301,17 @@ function appendMessage(text, role) {
   const box = document.getElementById('chatBox');
   const div = document.createElement('div');
   div.className = `message ${role}`;
-  div.textContent = text;
+  const parts = String(text || '').split(/(https?:\/\/[^\s)]+)/g);
+  parts.forEach((part, i) => {
+    if (i % 2 === 1) {
+      const a = document.createElement('a');
+      a.href = part; a.textContent = part; a.target = '_blank'; a.rel = 'noopener noreferrer';
+      a.style.textDecoration = 'underline';
+      div.appendChild(a);
+    } else if (part) {
+      div.appendChild(document.createTextNode(part));
+    }
+  });
   box.appendChild(div);
   box.scrollTop = box.scrollHeight;
 }
@@ -380,14 +390,10 @@ window.provisionTenant = async function provisionTenant(requestedText, provision
   }
   const opts = provisionOptions || {};
   const requestedName = opts.tenant_name || extractTenantName(requestedText) || extractTenantNameFromHistory();
-  const region = opts.region || 'us';
-  const environmentType = opts.type || 'dev';
-  const customHostname = opts.custom_domain_hostname || null;
-  const details = `${region}/${environmentType}${customHostname ? `, ${customHostname}` : ''}`;
   appendMessage(
     requestedName
-      ? `Creating your tenant "${requestedName}" (${details}). Provisioning and configuration typically take about a minute...`
-      : `Creating your tenant (${details}). Provisioning and configuration typically take about a minute...`,
+      ? `Creating "${requestedName}" (us/dev). This usually takes about a minute...`
+      : 'Creating your tenant (us/dev). This usually takes about a minute...',
     'assistant'
   );
 
@@ -402,9 +408,8 @@ window.provisionTenant = async function provisionTenant(requestedText, provision
         idToken: currentUser.idToken ?? null,
         email: currentUser.email ?? null,
         tenant_name: requestedName || null,
-        region,
-        type: environmentType,
-        custom_domain_hostname: customHostname,
+        region: opts.region || 'us',
+        type: opts.type || 'dev',
         agent: opts.agent || null,
         enable_idv: !!opts.enable_idv,
       }),
@@ -544,7 +549,7 @@ function renderTenantTable(rows) {
   table.style.cssText = 'width:100%;border-collapse:collapse;font-size:12px;line-height:1.4;color:#334155;';
   const thead = document.createElement('thead');
   const hr = document.createElement('tr');
-  ['Tenant name','Domain / Status','MCP URL',''].forEach(h => {
+  ['Tenant','Status','MCP URL',''].forEach(h => {
     const th = document.createElement('th');
     th.textContent = h;
     th.style.cssText = 'text-align:left;padding:6px 8px;border-bottom:1px solid #cbd5e1;color:#0b5394;font-weight:600;white-space:nowrap;';
@@ -557,19 +562,10 @@ function renderTenantTable(rows) {
     const tdName = document.createElement('td');
     tdName.style.cssText = 'padding:8px;vertical-align:top;border-bottom:1px solid #e2e8f0;';
     const name = document.createElement('div'); name.style.fontWeight='600'; name.textContent = t.tenant_name || t.tenant_id || '(unnamed)';
-    const id = document.createElement('div'); id.style.cssText='color:#64748b;font-size:11px;word-break:break-all;'; id.textContent=t.tenant_id || '';
-    tdName.appendChild(name); tdName.appendChild(id);
+    tdName.appendChild(name);
     const tdStatus = document.createElement('td');
-    tdStatus.style.cssText = 'padding:8px;vertical-align:top;border-bottom:1px solid #e2e8f0;';
-    const dom = document.createElement('div'); dom.textContent = t.domain || '';
-    const st = document.createElement('div'); st.style.cssText='color:#64748b;font-size:11px;'; st.textContent=t.status||'';
-    tdStatus.appendChild(dom); tdStatus.appendChild(st);
-    customDomainSummary(t).forEach(line => {
-      const cd = document.createElement('div');
-      cd.style.cssText='color:#64748b;font-size:11px;margin-top:3px;word-break:break-all;';
-      cd.textContent = line;
-      tdStatus.appendChild(cd);
-    });
+    tdStatus.style.cssText = 'padding:8px;vertical-align:top;border-bottom:1px solid #e2e8f0;white-space:nowrap;';
+    tdStatus.textContent = t.status || '';
     const tdUrl = document.createElement('td');
     tdUrl.style.cssText = 'padding:8px;vertical-align:top;border-bottom:1px solid #e2e8f0;word-break:break-all;';
     const code = document.createElement('code'); code.style.cssText='font-size:11px;'; code.textContent=t.mcp_endpoint||''; tdUrl.appendChild(code);
@@ -598,7 +594,7 @@ function renderTenantTable(rows) {
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Deactivation failed');
-        tr.style.opacity='0.45'; deact.textContent='Deactivated'; st.textContent=data.status || 'delete_requested';
+        tr.style.opacity='0.45'; deact.textContent='Deactivated'; tdStatus.textContent=data.status || 'delete_requested';
         appendMessage(data.message || `Deactivation requested for "${name}".`, 'assistant');
       } catch (err) {
         deact.disabled=false; deact.textContent='Deactivate';
@@ -606,13 +602,7 @@ function renderTenantTable(rows) {
       }
     };
     tdBtn.appendChild(btn);
-    if (t.custom_domain_cname_name && t.custom_domain_cname_value) {
-      const dnsBtn = document.createElement('button');
-      dnsBtn.textContent='Copy DNS'; dnsBtn.className='btn-sm';
-      dnsBtn.style.cssText='white-space:nowrap;padding:4px 10px;font-size:11px;margin-right:6px;';
-      dnsBtn.onclick = () => copyTextWithFeedback(dnsBtn, `${t.custom_domain_cname_name} -> ${t.custom_domain_cname_value}`, 'Copy DNS');
-      tdBtn.appendChild(dnsBtn);
-    }
+
     tdBtn.appendChild(deact);
     tr.appendChild(tdName); tr.appendChild(tdStatus); tr.appendChild(tdUrl); tr.appendChild(tdBtn);
     tbody.appendChild(tr);
@@ -620,48 +610,30 @@ function renderTenantTable(rows) {
   table.appendChild(tbody); card.appendChild(table); wrap.appendChild(card); box.appendChild(wrap); box.scrollTop = box.scrollHeight;
 }
 
-// Renders a tenant summary card (tenant ID + MCP endpoint) into the chat feed.
+// Renders a tenant summary card (MCP endpoint + status) into the chat feed.
 function renderTenantCard(info) {
   const box = document.getElementById('chatBox');
   const wrap = document.createElement('div');
   wrap.className = 'message assistant';
-
   const card = document.createElement('div');
-  card.style.cssText = 'border:1px solid #cbd5e1;border-radius:10px;padding:12px 14px;background:#f8fafc;max-width:520px;';
-
+  card.style.cssText = 'border:1px solid #cbd5e1;border-radius:10px;padding:12px 14px;background:#f8fafc;max-width:560px;';
   const title = document.createElement('div');
   title.style.cssText = 'font-weight:600;margin-bottom:8px;';
-  title.textContent = `${info.ready ? 'Tenant ready' : 'Tenant created'} — ${info.domain || ''}`;
-
-  const body = document.createElement('div');
-  body.style.cssText = 'font-size:12px;color:#475569;line-height:1.7;';
-  const rows = [
-    ['Tenant ID', info.tenant_id],
-    ['Domain', info.domain],
-    ['Status', info.status],
-    ['MCP Server', info.mcp_endpoint],
-    ['Custom domain', info.custom_domain],
-    ['Use in apps', info.custom_domain_app_url],
-    ['RP ID', info.custom_domain_rp_id],
-    ['CNAME', info.custom_domain_cname_name && info.custom_domain_cname_value ? `${info.custom_domain_cname_name} -> ${info.custom_domain_cname_value}` : null],
-    ['DNS status', info.custom_domain_verification_status || info.custom_domain_status],
-  ];
-  for (const [label, value] of rows) {
-    if (!value) continue;
-    const row = document.createElement('div');
-    const key = document.createElement('span');
-    key.textContent = label + ': ';
-    key.style.fontWeight = '600';
-    const code = document.createElement('code');
-    code.textContent = value;
-    code.style.wordBreak = 'break-all';
-    row.appendChild(key);
-    row.appendChild(code);
-    body.appendChild(row);
-  }
-
+  title.textContent = `${info.tenant_name || 'Tenant'} — ${info.status || (info.ready ? 'ready' : 'provisioning')}`;
+  const row = document.createElement('div');
+  row.style.cssText = 'display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap;font-size:12px;color:#475569;';
+  const code = document.createElement('code');
+  code.textContent = info.mcp_endpoint || '';
+  code.style.cssText = 'word-break:break-all;flex:1;min-width:180px;';
+  const btn = document.createElement('button');
+  btn.textContent = 'Copy MCP URL';
+  btn.className = 'btn-sm';
+  btn.style.cssText = 'white-space:nowrap;padding:4px 10px;font-size:11px;';
+  btn.onclick = () => copyTextWithFeedback(btn, info.mcp_endpoint || '', 'Copy MCP URL');
+  row.appendChild(code);
+  row.appendChild(btn);
   card.appendChild(title);
-  card.appendChild(body);
+  card.appendChild(row);
   wrap.appendChild(card);
   box.appendChild(wrap);
   box.scrollTop = box.scrollHeight;

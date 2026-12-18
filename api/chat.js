@@ -96,9 +96,10 @@ USAGE & METRICS DATA:
 
 TENANT PROVISIONING:
 - DVLY can create a full managed Auth0 tenant for a signed-in user — provisioned and automatically configured with a login prompt, passkey + password connection, an EventBridge log stream, and a hosted MCP server exposing the tenant's Auth0 Management API as tools, pre-registered for Claude, VS Code Copilot, GitHub Copilot CLI, and Zed.
-- Tenant creation uses a deterministic guided flow. If the user asks to create/provision/set up a tenant, the backend asks one question per turn for: friendly name, region (default us), environment type (dev/test/prod; default dev), custom Auth0 hostname, and final confirmation.
+- Tenant creation is a deterministic guided flow: name, MCP client choice (Claude/VS Code Copilot/Copilot CLI/Zed/other), then explicit agreement to Sandbox Terms of Service & Acceptable Use Policy (link: https://dvlysolutions.com/sandbox-terms.html). Do not start provisioning until the user agrees.
+- Default to us dev tenant unless the user explicitly specifies otherwise.
 - If the user is not signed in, tell them to sign in with the passkey button first and do not emit [PROVISION_TENANT].
-- Never invent tenant names, regions, types, or hostnames. Never emit [PROVISION_TENANT] yourself — the guided flow owns that marker.
+- Never invent tenant names. Never emit [PROVISION_TENANT] yourself — the guided flow owns that marker.
 - Do NOT treat a tenant-creation request as a tenant-list request, even if a tenant with a similar name already exists.
 - Do NOT include [PROVISION_TENANT] for vague mentions or questions about what a tenant is, pricing, or how it works — just answer and offer to set it up.
 
@@ -316,36 +317,37 @@ function latestProvisionState(turns) {
   }
   return null;
 }
+function extractProvisionAgent(text) {
+  const m = String(text || '').toLowerCase();
+  if (/\b(vs ?code|visual studio code|github copilot in vs ?code)\b/.test(m)) return 'vscode';
+  if (/\b(copilot cli|github copilot cli|gh copilot)\b/.test(m)) return 'copilot';
+  if (/\b(zed)\b/.test(m)) return 'zed';
+  if (/\b(claude(?:\.ai| code| desktop)?|anthropic)\b/.test(m)) return 'claude';
+  if (/\b(other|later|unknown|decide later|not sure|skip)\b/.test(m)) return 'unknown';
+  return null;
+}
+function agentLabel(agent) {
+  const labels = { claude: 'Claude (Claude.ai + Claude Code)', vscode: 'VS Code Copilot', copilot: 'GitHub Copilot CLI', zed: 'Zed', unknown: 'another/later agent' };
+  return labels[agent] || labels.unknown;
+}
 function startProvisionState(text) {
   const name = extractRequestedTenantName(text);
-  const region = extractProvisionRegion(text);
-  const type = extractProvisionType(text);
-  const hostname = extractProvisionHostname(text);
-  const state = { step: 'name', name, region, type, hostname };
-  if (name) state.step = 'region';
-  if (name && region) state.step = 'type';
-  if (name && region && type) state.step = 'hostname';
-  if (name && region && type && hostname !== null) state.step = 'confirm';
+  const region = extractProvisionRegion(text) || 'us';
+  const type = extractProvisionType(text) || 'dev';
+  const agent = extractProvisionAgent(text);
+  const state = { step: 'name', name, region, type, agent: agent || null, tosAccepted: false };
+  if (name) state.step = 'agent';
+  if (name && agent) state.step = 'tos';
   return state;
-}
-function hostnameLabel(state) {
-  if (!state.hostname) return 'derived from your email domain';
-  return state.hostname;
 }
 function provisionStepPrompt(state) {
   if (state.step === 'name') {
-    return 'What friendly name do you want for this tenant? This becomes the Auth0 tenant name/slug, e.g. acme-ciam-dev.';
+    return 'What tenant name/slug do you want? (Example: acme-dev)';
   }
-  if (state.step === 'region') {
-    return 'Which region should this tenant run in? Options: us, eu, au, jp, ca, uk. Default: us (reply "us" or "default").';
+  if (state.step === 'agent') {
+    return "Which MCP client will you use? Reply with: Claude, VS Code Copilot, Copilot CLI, Zed, or other. (If you pick Claude, we'll register both Claude web and Claude Code.)";
   }
-  if (state.step === 'type') {
-    return 'Which environment type? dev, test, or prod (staging maps to test). Default: dev.';
-  }
-  if (state.step === 'hostname') {
-    return 'What hostname should we use for the custom Auth0 domain? Reply with just the hostname, e.g. auth.example.com, or "skip" to derive one later.';
-  }
-  return `Please confirm: tenant "${state.name}" in ${state.region || 'us'} as ${state.type || 'dev'}, with custom domain ${hostnameLabel(state)}. Reply "yes" to create it, or tell me what to change.`;
+  return `Before creating tenant "${state.name}" (${state.region}/${state.type}), reply "I agree" to the Sandbox Terms of Service & Acceptable Use Policy: https://dvlysolutions.com/sandbox-terms.html`;
 }
 function provisionStepReply(state) {
   return { response: `${provisionStepPrompt(state)}\n\n${encodeProvisionState(state)}` };
@@ -368,42 +370,34 @@ function handleProvisionPreflight({ authenticated, message, priorTurns }) {
   if (state.step === 'name') {
     const name = extractRequestedTenantName(text);
     if (!name) return provisionStepReply(state);
-    return provisionStepReply({ ...state, name, step: 'region' });
+    return provisionStepReply({ ...state, name, step: 'agent' });
   }
-  if (state.step === 'region') {
-    const region = /\b(default|standard)\b/i.test(text) ? 'us' : extractProvisionRegion(text);
-    if (!region) return provisionStepReply(state);
-    return provisionStepReply({ ...state, region, step: 'type' });
+  if (state.step === 'agent') {
+    const agent = extractProvisionAgent(text);
+    if (!agent) return provisionStepReply(state);
+    return provisionStepReply({ ...state, agent, step: 'tos' });
   }
-  if (state.step === 'type') {
-    const type = /\b(default|standard)\b/i.test(text) ? 'dev' : extractProvisionType(text);
-    if (!type) return provisionStepReply(state);
-    return provisionStepReply({ ...state, type, step: 'hostname' });
+  // Legacy states from previous flow: skip straight to TOS/confirmation.
+  if (state.step === 'region' || state.step === 'type' || state.step === 'hostname' || state.step === 'confirm') {
+    if (isProvisionConfirmation(text) && state.step === 'confirm') {
+      return {
+        response: `Creating tenant "${state.name}" (${state.region || 'us'}/${state.type || 'dev'}, ${agentLabel(state.agent)}).\n\n[PROVISION_TENANT]`,
+        provisionOptions: { tenant_name: state.name, region: state.region || 'us', type: state.type || 'dev', agent: state.agent || 'unknown', enable_idv: false },
+      };
+    }
+    return provisionStepReply({ ...state, step: 'tos' });
   }
-  if (state.step === 'hostname') {
-    const hostname = extractProvisionHostname(text);
-    if (hostname === null) return provisionStepReply(state);
-    return provisionStepReply({ ...state, hostname, step: 'confirm' });
+  const accepted = /\b(i agree|agree|accepted|accept|yes)\b/i.test(text) && /\bagree\b/i.test(text) || /^yes$/i.test(text) || /^i agree$/i.test(text);
+  if (!accepted) {
+    return provisionStepReply({ ...state, step: 'tos' });
   }
-  const updatedName = extractRequestedTenantName(text);
-  const updatedRegion = extractProvisionRegion(text);
-  const updatedType = extractProvisionType(text);
-  const updatedHostname = extractProvisionHostname(text);
-  let changed = false;
-  if (updatedName) { state.name = updatedName; changed = true; }
-  if (updatedRegion) { state.region = updatedRegion; changed = true; }
-  if (updatedType) { state.type = updatedType; changed = true; }
-  if (updatedHostname !== null) { state.hostname = updatedHostname; changed = true; }
-  if (changed) return provisionStepReply({ ...state, step: 'confirm' });
-  if (!isProvisionConfirmation(text)) return provisionStepReply({ ...state, step: 'confirm' });
   return {
-    response: `Great — creating tenant "${state.name}" in ${state.region} as ${state.type} with custom domain ${hostnameLabel(state)}.\n\n[PROVISION_TENANT]`,
+    response: `Creating tenant "${state.name}" (${state.region || 'us'}/${state.type || 'dev'}, ${agentLabel(state.agent)}).\n\n[PROVISION_TENANT]`,
     provisionOptions: {
       tenant_name: state.name,
-      region: state.region,
-      type: state.type,
-      custom_domain_hostname: state.hostname || null,
-      agent: 'unknown',
+      region: state.region || 'us',
+      type: state.type || 'dev',
+      agent: state.agent || 'unknown',
       enable_idv: false,
     },
   };
