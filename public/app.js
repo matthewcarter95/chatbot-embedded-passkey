@@ -7,6 +7,7 @@ const CLIENT_ID = window.AUTH0_CONFIG?.clientId;
 
 let currentUser = null;         // { email, sub, accessToken }
 let conversationHistory = [];   // [{ role, content }]
+let postProvisionState = null;
 
 // Assessment state
 let assessmentState = {
@@ -162,6 +163,16 @@ window.sendMessage = async function sendMessage() {
   const input = document.getElementById('messageInput');
   const message = input.value.trim();
   if (!message) return;
+
+  if (postProvisionState) {
+    appendMessage(message, 'user');
+    input.value = '';
+    conversationHistory.push({ role: 'user', content: message });
+    const answer = await handlePostProvisionAnswer(message);
+    conversationHistory.push({ role: 'assistant', content: answer });
+    appendMessage(answer, 'assistant');
+    return;
+  }
 
   appendMessage(message, 'user');
   input.value = '';
@@ -419,8 +430,8 @@ window.provisionTenant = async function provisionTenant(requestedText, provision
 
     renderTenantCard(data);
     if (data.ready) {
-      appendMessage(`Your tenant ${data.domain} is live and fully configured. Ask me for usage data any time.`, 'assistant');
-      if (data.custom_domain) appendMessage(formatCustomDomainInstructions(data), 'assistant');
+      appendMessage(`Your tenant ${data.domain} is live and fully configured.`, 'assistant');
+      promptForTenantExtras(data, opts);
     } else {
       const detail = data.error ? ` (${data.error})` : '';
       appendMessage(
@@ -431,7 +442,7 @@ window.provisionTenant = async function provisionTenant(requestedText, provision
       const final = await pollTenantUntilReady(data.tenant_id, currentUser.accessToken);
       if (final && final.status === 'ready') {
         appendMessage(`Your tenant ${final.domain || data.domain} is now fully configured and ready to use.`, 'assistant');
-        if (final.custom_domain) appendMessage(formatCustomDomainInstructions(final), 'assistant');
+        promptForTenantExtras(final, opts);
       } else if (final && final.status === 'failed') {
         appendMessage(`Configuration of your tenant ran into a problem${final.error ? `: ${final.error}` : ''}.`, 'assistant error');
       }
@@ -442,7 +453,7 @@ window.provisionTenant = async function provisionTenant(requestedText, provision
 };
 
 // Polls /api/tenant-status until the tenant is ready/failed or the budget runs out.
-async function pollTenantUntilReady(tenantId, token, attempts = 20, intervalMs = 3000) {
+async function pollTenantUntilReady(tenantId, token, attempts = 60, intervalMs = 3000) {
   for (let i = 0; i < attempts; i++) {
     await new Promise((r) => setTimeout(r, intervalMs));
     try {
@@ -456,6 +467,89 @@ async function pollTenantUntilReady(tenantId, token, attempts = 20, intervalMs =
     } catch { /* transient — keep polling */ }
   }
   return null;
+}
+
+function normalizeHostnameInput(input) {
+  const host = String(input || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/[/?#].*$/, '')
+    .replace(/\.$/, '');
+  return /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/.test(host) ? host : null;
+}
+
+function promptForTenantExtras(info, opts) {
+  if (!info?.tenant_id || postProvisionState) return;
+  const options = opts || {};
+  const state = {
+    tenantId: info.tenant_id,
+    tenantName: info.tenant_name || null,
+    enableIdv: !!options.enable_idv,
+    customDomainHostname: normalizeHostnameInput(options.custom_domain_hostname),
+    step: null,
+  };
+  if (!state.enableIdv) {
+    state.step = 'idv';
+    postProvisionState = state;
+    appendMessage('Optional add-on: do you want to enable identity verification (IDV) on this tenant? Persona charges per verification. Reply yes or no.', 'assistant');
+    return;
+  }
+  if (!state.customDomainHostname && !info.custom_domain) {
+    state.step = 'domain';
+    postProvisionState = state;
+    appendMessage("Optional: do you want a custom Auth0 login domain? Reply with a hostname like auth.example.com, or 'skip'.", 'assistant');
+  }
+}
+
+async function handlePostProvisionAnswer(message) {
+  const state = postProvisionState;
+  if (!state) return '';
+  const answer = message.trim().toLowerCase();
+
+  if (state.step === 'idv') {
+    if (/^(yes|y|enable|enabled|on|add|add it|please|ok|okay)$/.test(answer)) state.enableIdv = true;
+    else if (/^(no|n|skip|none|off|dont|don't)$/.test(answer)) state.enableIdv = false;
+    else return 'Please reply yes or no for IDV.';
+    state.step = 'domain';
+    return "Optional: do you want a custom Auth0 login domain? Reply with a hostname like auth.example.com, or 'skip'.";
+  }
+
+  if (state.step === 'domain') {
+    let hostname = null;
+    if (!/^(no|n|skip|none)$/.test(answer)) {
+      hostname = normalizeHostnameInput(message);
+      if (!hostname) return "Please reply with a valid hostname like auth.example.com, or 'skip'.";
+    }
+    state.step = 'applying';
+    try {
+      const res = await fetch(`${API_BASE}/api/update-tenant-options`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${currentUser.accessToken}`,
+        },
+        body: JSON.stringify({
+          idToken: currentUser.idToken ?? null,
+          email: currentUser.email ?? null,
+          tenant_id: state.tenantId,
+          enable_idv: state.enableIdv,
+          custom_domain_hostname: hostname,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Tenant update failed');
+      postProvisionState = null;
+      const idvText = state.enableIdv ? 'IDV will be enabled' : 'IDV will stay off';
+      const domainText = hostname ? `custom domain ${hostname} will be configured` : 'custom domain was skipped';
+      return `${idvText}; ${domainText}. The tenant will be ready again shortly.`;
+    } catch (err) {
+      state.step = 'domain';
+      return `Couldn't apply those options: ${err.message}. Reply with a hostname or 'skip' to try again.`;
+    }
+  }
+
+  return '';
 }
 
 // Extracts a requested tenant name from the user's message, if any.
